@@ -332,7 +332,7 @@ void ESPWiFiSensing::loop() {
       const uint32_t last_3 = mvs_3_last_confirmation_ms_.load(std::memory_order_relaxed);
       const bool active_3 = seen_3 && static_cast<uint32_t>(now - last_3) < motion_hold_time_ms_;
       if (!mvs_3_initial_state_published_) {
-        motion_3_binary_sensor_->publish_state(false);
+        motion_binary_sensor_->publish_state(false);
         mvs_3_initial_state_published_ = true;
       }
       if (active_3 != mvs_3_published_state_) {
@@ -341,7 +341,7 @@ void ESPWiFiSensing::loop() {
         const char *via = route == 2 ? "GLOBAL70" : route == 1 ? "GLOBAL48" : "SEM";
         ESP_LOGI(TAG, "ESTADO: MOVIMENTO=%s | ULTIMA_VIA=%s | RETENCAO=%u ms",
                  active_3 ? "ON" : "OFF", via, static_cast<unsigned>(motion_hold_time_ms_));
-        motion_3_binary_sensor_->publish_state(active_3);
+        motion_binary_sensor_->publish_state(active_3);
       }
       if (static_cast<uint32_t>(now - learn_last_log_ms_) >= 60000U) {
         learn_last_log_ms_ = now;
@@ -461,15 +461,15 @@ void ESPWiFiSensing::loop() {
     const bool seen = this->mvs_confirmation_seen_.load(std::memory_order_acquire);
     const uint32_t last = this->mvs_last_confirmation_ms_.load(std::memory_order_relaxed);
     const bool active = seen && static_cast<uint32_t>(now - last) < this->motion_hold_time_ms_;
-    if (!this->mvs_initial_state_published_ && this->motion_binary_sensor_ != nullptr) {
-      this->motion_binary_sensor_->publish_state(false);
+    if (!this->mvs_initial_state_published_ && this->motion_3_binary_sensor_ != nullptr) {
+      this->motion_3_binary_sensor_->publish_state(false);
       this->mvs_initial_state_published_ = true;
     }
     if (active != this->mvs_published_state_) {
       this->mvs_published_state_ = active;
-      ESP_LOGI(TAG, "MVS motion %s (hold=%u ms)", active ? "ON" : "OFF",
+      ESP_LOGI(TAG, "MVS1 observer %s (hold=%u ms)", active ? "ON" : "OFF",
                static_cast<unsigned>(this->motion_hold_time_ms_));
-      if (this->motion_binary_sensor_ != nullptr) this->motion_binary_sensor_->publish_state(active);
+      if (this->motion_3_binary_sensor_ != nullptr) this->motion_3_binary_sensor_->publish_state(active);
     }
     if (seen && last != this->mvs_last_logged_confirmation_ms_) {
       // Throttle refresh logs while retaining the actual timestamp on every confirmation.
@@ -873,7 +873,7 @@ void ESPWiFiSensing::csi_callback_(
     self->latest_csi_metric_ = static_cast<uint32_t>(result.score * 100.0f);
     // MVS-3 parses ORIGINAL CSI bytes into its own parser and private state.
     // It never reads the MVS-256 decision, score, profile or learning state.
-    if (packet.len == 256 && self->motion_3_binary_sensor_ != nullptr) {
+    if (packet.len == 256 && self->motion_binary_sensor_ != nullptr) {
       const auto &raw_256 = self->csi_3_parser_.parse(packet);
       const auto third = self->mvs_3_algorithm_.process(raw_256, sample_now);
       if (third.motion) {
@@ -1036,8 +1036,8 @@ void ESPWiFiSensing::dump_config() {
     ESP_LOGCONFIG(TAG, "  Statistics update: %u ms", static_cast<unsigned>(this->statistics_update_ms_));
     ESP_LOGCONFIG(TAG, "  Debounce: %u", static_cast<unsigned>(this->motion_debounce_));
   }
-  LOG_BINARY_SENSOR("  ", "CSI Motion 256 Learned", this->motion_3_binary_sensor_);
-  LOG_BINARY_SENSOR("  ", "CSI Motion 256", this->motion_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "MVS1 Observador", this->motion_3_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "CSI Motion", this->motion_binary_sensor_);
 }
 
 }  // namespace esp_wifi_sensing

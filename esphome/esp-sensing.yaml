@@ -184,12 +184,31 @@ switch:
       inverted: true
     restore_mode: ALWAYS_OFF
 
+script:
+  # O MVS1 observa em paralelo: após ficar OFF durante 1 h, suspende os pings.
+  # Qualquer novo ON reinicia este controlo e volta a ligar os pings imediatamente.
+  - id: mvs1_ping_policy
+    mode: restart
+    then:
+      - if:
+          condition:
+            binary_sensor.is_on: mvs1_observer
+          then:
+            - switch.turn_on: mvs_router_pings
+          else:
+            - delay: 1h
+            - if:
+                condition:
+                  binary_sensor.is_off: mvs1_observer
+                then:
+                  - switch.turn_off: mvs_router_pings
+
 binary_sensor:
   - platform: esp_wifi_sensing
     esp_wifi_sensing_id: wifi_sensing
     motion:
-      id: motion_detected
       name: "CSI Motion"
+      id: motion_detected
       on_state:
         then:
           - if:
@@ -202,40 +221,10 @@ binary_sensor:
           - lambda: |-
               auto now = id(mvs_daily_log_clock).now();
               if (!now.is_valid()) {
-                ESP_LOGW("mvs_log", "MVS1 mudou de estado sem hora sincronizada; evento não registado");
-                return;
-              }
-              if (id(motion_detected).state) {
-                if (id(mvs1_episode_start_epoch) == 0) {
-                  id(mvs1_episode_start_epoch) = static_cast<int64_t>(now.timestamp);
-                  id(mvs1_episode_start_iso) = now.strftime("%Y-%m-%dT%H:%M:%S%z");
-                }
-                return;
-              }
-              if (id(mvs1_episode_start_epoch) == 0) return;
-              const int64_t duration = static_cast<int64_t>(now.timestamp) -
-                                       id(mvs1_episode_start_epoch);
-              if (duration >= 0) {
-                id(mvs_csv_data) += id(mvs1_episode_start_iso) + "," +
-                    now.strftime("%Y-%m-%dT%H:%M:%S%z") + ",MVS1," +
-                    std::to_string(static_cast<long long>(duration)) + "\n";
-              } else {
-                ESP_LOGW("mvs_log", "Hora recuou durante episódio MVS1; evento descartado");
-              }
-              id(mvs1_episode_start_epoch) = 0;
-              id(mvs1_episode_start_iso).clear();
-    motion_3:
-      name: "CSI Motion 256 Learned"
-      id: csi_movimento_3
-      on_state:
-        then:
-          - lambda: |-
-              auto now = id(mvs_daily_log_clock).now();
-              if (!now.is_valid()) {
                 ESP_LOGW("mvs_log", "MVS3 mudou de estado sem hora sincronizada; evento não registado");
                 return;
               }
-              if (id(csi_movimento_3).state) {
+              if (id(motion_detected).state) {
                 if (id(mvs3_episode_start_epoch) == 0) {
                   id(mvs3_episode_start_epoch) = static_cast<int64_t>(now.timestamp);
                   id(mvs3_episode_start_iso) = now.strftime("%Y-%m-%dT%H:%M:%S%z");
@@ -254,6 +243,37 @@ binary_sensor:
               }
               id(mvs3_episode_start_epoch) = 0;
               id(mvs3_episode_start_iso).clear();
+    motion_3:
+      id: mvs1_observer
+      name: "MVS1 Observador"
+      on_state:
+        then:
+          - script.execute: mvs1_ping_policy
+          - lambda: |-
+              auto now = id(mvs_daily_log_clock).now();
+              if (!now.is_valid()) {
+                ESP_LOGW("mvs_log", "MVS1 mudou de estado sem hora sincronizada; evento não registado");
+                return;
+              }
+              if (id(mvs1_observer).state) {
+                if (id(mvs1_episode_start_epoch) == 0) {
+                  id(mvs1_episode_start_epoch) = static_cast<int64_t>(now.timestamp);
+                  id(mvs1_episode_start_iso) = now.strftime("%Y-%m-%dT%H:%M:%S%z");
+                }
+                return;
+              }
+              if (id(mvs1_episode_start_epoch) == 0) return;
+              const int64_t duration = static_cast<int64_t>(now.timestamp) -
+                                       id(mvs1_episode_start_epoch);
+              if (duration >= 0) {
+                id(mvs_csv_data) += id(mvs1_episode_start_iso) + "," +
+                    now.strftime("%Y-%m-%dT%H:%M:%S%z") + ",MVS1," +
+                    std::to_string(static_cast<long long>(duration)) + "\n";
+              } else {
+                ESP_LOGW("mvs_log", "Hora recuou durante episódio MVS1; evento descartado");
+              }
+              id(mvs1_episode_start_epoch) = 0;
+              id(mvs1_episode_start_iso).clear();
     top3:
       name: "MVS3 TOP3"
       entity_category: diagnostic
