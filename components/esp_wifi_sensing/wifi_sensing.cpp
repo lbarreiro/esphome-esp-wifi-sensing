@@ -142,10 +142,6 @@ void ESPWiFiSensing::setup() {
   ESP_LOGI(TAG, "ESP Wi-Fi Sensing bridge starting...");
   ESP_LOGI(TAG, "CSI sensing initialization");
   this->pipeline_.set_gain_compensation_enabled(this->gain_compensation_enabled_);
-  if (this->selected_algorithm_ == CsiAlgorithm::MVS && this->motion_binary_sensor_ != nullptr) {
-    this->motion_binary_sensor_->publish_state(false);
-    this->mvs_initial_state_published_ = true;
-  }
 }
 
 
