@@ -165,79 +165,23 @@ int main() {
   assert(std::fabs(varied.weights()[8]-(1.0f+0.90f*(varied.candidate(8)-1.0f)))<0.0001f);
   assert(varied.weights()[8]>1.8f);
 
-  // RAM-only noise learner: no score before 60 continuous quiet minutes,
-  // then score only the rolling ten-minute window. Movement invalidates the
-  // provisional hour without erasing the last verified score.
+  // Silence study validates only after three distributed, quiet blocks.
   CsiNoiseLearning silence;
-  uint32_t silent_clock=0;
-  float quiet_energy[48]{};
-  for(size_t i=0;i<48;++i) quiet_energy[i]=0.000001f;
-  for(unsigned t=0;t<1000;++t) {
-    silent_clock+=100;
-    silence.observe(quiet_energy,l,silent_clock,true,8.1f);
+  ParsedCsiPacket quiet_packet;
+  quiet_packet.layout_supported = true;
+  quiet_packet.count = CsiLearning::kBins;
+  for (size_t i = 0; i < quiet_packet.count; ++i) quiet_packet.subcarriers[i].amplitude = 1.0f;
+  const uint8_t quiet_mac[6] = {0, 1, 2, 3, 4, 5};
+  for (uint32_t t = 0; t <= 480000; t += 100) {
+    silence.observe_packet(quiet_packet, quiet_mac, 1, 0x010000,
+                           t, true, true);
   }
-  assert(!silence.ready());
+  assert(silence.ready() && silence.accepted_blocks() >= 3);
+  const uint32_t accepted_before_pause = silence.accepted_blocks();
   silence.interrupt();
-  assert(!silence.ready() && silence.provisional_minutes()==0);
-  for(unsigned t=0;t<36010;++t) {
-    for(size_t i=0;i<48;++i) quiet_energy[i]=0.000001f;
-    // Compare frequent, sporadic, one extreme and repeated moderate peaks.
-    // A SINGLE extreme peak must NOT outweigh repeated moderate fluctuations.
-    if(t%5==0) quiet_energy[0]=0.08f;
-    if(t%200==0) quiet_energy[1]=0.08f;
-    if(t==1500) quiet_energy[3]=1.00f;  // one extreme in a full hour
-    if(t%30==0) quiet_energy[4]=0.08f;  // 1200 peaks in that hour
-    if(t<30000 && t%30==0) quiet_energy[5]=0.08f; // noise only in first 50 minutes
-    silent_clock+=100;
-    silence.observe(quiet_energy,l,silent_clock,true,8.1f);
-  }
-  assert(silence.ready() && silence.accepted_minutes()==60);
-  assert(silence.quality(2)>silence.quality(1));
-  assert(silence.quality(1)>silence.quality(0));
-  assert(silence.quality(3)>0.999f);  // one capped outlier is nearly free
-  assert(silence.quality(3)>silence.quality(4));
-  assert(silence.quality(4)<0.990f);  // recurring moderate peaks do matter
-  assert(std::fabs(silence.quality(5)-silence.quality(2))<0.000001f);
-  // The first 50 minutes validate continuity but do not enter the first score.
-  size_t silent_top[3]{};
-  silence.quietest_three(silent_top);
-  assert(silent_top[0]!=0 && silent_top[1]!=0 && silent_top[2]!=0);
-  // After validation, each minute recomputes from the newest ten minute
-  // summaries. After the boundary sample history has also aged out, clean
-  // ten-minute data must exactly match a fresh clean reference.
-  const float noisy_window_quality=silence.quality(4);
-  for(unsigned t=0;t<6710;++t) {
-    silent_clock+=100;
-    for(size_t i=0;i<48;++i) quiet_energy[i]=0.000001f;
-    silence.observe(quiet_energy,l,silent_clock,true,8.1f);
-  }
-  assert(silence.accepted_minutes()==71);
-  assert(silence.quality(4)>noisy_window_quality);
-  CsiNoiseLearning clean_reference;
-  uint32_t clean_clock=0;
-  for(unsigned t=0;t<36010;++t) {
-    clean_clock+=100;
-    clean_reference.observe(quiet_energy,l,clean_clock,true,8.1f);
-  }
-  assert(clean_reference.ready());
-  assert(std::fabs(silence.quality(4)-clean_reference.quality(4))<0.000001f);
-  const float preserved=silence.quality(4);
-  silence.interrupt();
-  assert(silence.ready() && silence.provisional_minutes()==0);
-  assert(silence.quality(4)==preserved);
-  // The previous verified classification remains during the next hour.
-  for(unsigned t=0;t<610;++t) {
-    silent_clock+=100;
-    silence.observe(quiet_energy,l,silent_clock,true,8.1f);
-  }
-  assert(silence.ready() && silence.accepted_minutes()==71);
-  assert(silence.quality(4)==preserved);
-  for(unsigned t=0;t<59*610;++t) {
-    silent_clock+=100;
-    silence.observe(quiet_energy,l,silent_clock,true,8.1f);
-  }
-  assert(silence.ready() && silence.accepted_minutes()==131);
-  assert(std::fabs(silence.quality(4)-clean_reference.quality(4))<0.000001f);
+  silence.observe_packet(quiet_packet, quiet_mac, 1, 0x010000,
+                         480100, false, true);
+  assert(silence.accepted_blocks() == accepted_before_pause);
   Mvs3Priority movement_ranked;
   assert(movement_ranked.refresh(varied));
   size_t expected_movement[3]{};

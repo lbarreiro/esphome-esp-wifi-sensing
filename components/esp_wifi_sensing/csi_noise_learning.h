@@ -48,6 +48,8 @@ class CsiNoiseLearning {
     remember_(frame,mac,channel,format,now);
   }
 
+  void interrupt(){if(block_started_)++interruptions_;pause_();}
+
   size_t best_qualified_three(const CsiLearning &learning,uint32_t (&bins)[3],
        uint8_t (&movement)[3],float (&weight)[3],float (&variation)[3]) const {
     bins[0]=bins[1]=bins[2]=0; movement[0]=movement[1]=movement[2]=0;
@@ -100,7 +102,6 @@ class CsiNoiseLearning {
     for(size_t w=0;w<kWindows;++w){window_valid_[w]=false;for(size_t b=0;b<kBins;++b)window_variation_[w][b]=0;}
   }
   void pause_(){block_started_=false;have_previous_=false;pair_count_=0;}
-  void interrupt(){if(block_started_)++interruptions_;pause_();}
   void advance_to_(uint32_t now){
     if(!block_started_){begin_block_(now);return;}
     const uint32_t elapsed=static_cast<uint32_t>(now-block_started_ms_);
@@ -124,9 +125,12 @@ class CsiNoiseLearning {
       if(accepted_blocks_<UINT32_MAX)++accepted_blocks_;
     }
   }
-  float measured_variation_(size_t b)const{
-    if(!ready())return 0;float v[kRequiredBlocks]{};for(size_t i=0;i<kRequiredBlocks;++i)v[i]=block_history_[i][b];
-    std::sort(v,v+kRequiredBlocks);return v[1];
+  float measured_variation_(size_t b) const {
+    if (!ready()) return 0;
+    float values[kRequiredBlocks]{};
+    for (size_t i = 0; i < kRequiredBlocks; ++i) values[i] = block_history_[i][b];
+    std::sort(values, values + kRequiredBlocks);
+    return values[1];
   }
 };
 } }
