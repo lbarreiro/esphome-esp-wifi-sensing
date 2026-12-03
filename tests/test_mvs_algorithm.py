@@ -80,39 +80,36 @@ def test_cpp_uses_temporal_jitter_and_filter_not_absolute_baseline():
     assert "temporal_jitter_" in src and "update_filter_" in src
     assert "baseline_" not in src and "score_window_" not in src
 
-def test_native_ha_diagnostics_preserve_motion_sensor():
+def test_native_ha_diagnostics_show_study_only_silence_scores():
     component = Path("components/esp_wifi_sensing")
     binary = (component / "binary_sensor.py").read_text()
     sensor = (component / "sensor.py").read_text()
     text_sensor = (component / "text_sensor.py").read_text()
     assert "CONF_MOTION_3" in binary and "CONF_MOTION" in binary
+    assert "CONF_MOTION_MVS3" in binary
     assert "CONF_TOP3" in binary
     assert "ultima_minutos" in sensor and "portadora_mais_fraca" in sensor
     assert "portadoras_top" in text_sensor and "via" in text_sensor
     assert "top_classificacao" in text_sensor
     assert "set_top_classificacao_text_sensor" in (component / "wifi_sensing.h").read_text()
     cpp = (component / "wifi_sensing.cpp").read_text()
-    assert "priority_top_movement_" in cpp and "priority_top_silence_" in cpp
-    assert '%u:%u/%u' in cpp
-    assert '%u:%u/%.3f' not in cpp
-    assert "silence_position" in cpp
-    assert "mvs3_ha_silence_positions_[i] =" in cpp
-    assert "Freeze silence ranks for this TOP composition" in cpp
-    assert "silence_eligible_position_" in cpp
-    assert "SILENCIO ELEGIVEIS: %s" in cpp
-    assert "SILENCIO TOP: %s" in cpp
-    assert '"SILENCIO Q[' not in cpp
+    assert "silence_top_weights_" in cpp and "silence_top_movement_" in cpp
+    assert '"%u:%u/%.2f"' in cpp
+    assert '"##"' in cpp and "PENDENTE" in cpp
+    assert "silence_top_count_" in cpp
+    assert "SILENCIO 5/8 (observacao)" in cpp and "var=%.4f" in cpp
+    assert "silence_eligible_position_" not in cpp
     priority = (component / "mvs3_priority.h").read_text()
     assert "return refresh_legacy_(learning, weights_changed);" in priority
     assert "return learning.candidate(i);" in priority
     assert "noise_" not in priority
     noise = (component / "csi_noise_learning.h").read_text()
-    assert "std::min(1.0, intensity / n)" in noise
-    assert "std::min(1.0, intensity / peaks)" not in noise
-    assert "static constexpr size_t kWindow = 10;" in noise
-    assert "recompute_quality_from_window_" in noise
-    assert "0.98f * quality_" not in noise
-    assert "JANELA=10MIN" in cpp
+    assert "kPairMinMs=50" in noise and "kPairMaxMs=150" in noise
+    assert "kWindowMs=10000" in noise and "kBlockMs=120000" in noise
+    assert "kMinPairs=25" in noise and "kMinWindows=8" in noise
+    assert "kRequiredBlocks=3" in noise and "best_qualified_three" in noise
+    assert "1.20f" in noise and "0.20f" in noise
+    assert "observe_packet" in cpp and "noise_" not in priority
 
 def test_fixed_renewal_two_peaks():
     model=RadarModel()
