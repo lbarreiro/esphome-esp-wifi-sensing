@@ -843,9 +843,9 @@ void ESPWiFiSensing::csi_callback_(
       const bool quiet_allowed=!result.motion&&!third.motion&&!primary_held&&!learned_held;
       const auto &learn=self->mvs_3_algorithm_.learning();
       auto &noise=self->mvs_3_algorithm_.noise_learning();
-      const uint32_t format=(static_cast<uint32_t>(data->rx_ctrl.sig_mode)<<24U)|
-          (static_cast<uint32_t>(data->rx_ctrl.cwb)<<16U)|
-          (static_cast<uint32_t>(data->rx_ctrl.mcs)<<8U)|static_cast<uint32_t>(data->rx_ctrl.rate);
+      const uint32_t format=(static_cast<uint32_t>(data->rx_ctrl.cur_bb_format)<<16U)|
+          (static_cast<uint32_t>(data->rx_ctrl.second)<<8U)|
+          static_cast<uint32_t>(data->rx_ctrl.rate);
       noise.observe_packet(raw_256,data->mac,data->rx_ctrl.channel,format,sample_now,
           self->ping_enabled_.load(std::memory_order_relaxed),quiet_allowed);
       uint32_t bins[3]{};uint8_t movement[3]{};float weights[3]{},variations[3]{};
