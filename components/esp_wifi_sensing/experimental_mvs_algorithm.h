@@ -17,13 +17,7 @@ namespace esp_wifi_sensing {
 class ExperimentalMvsAlgorithm {
  public:
   ExperimentalMvsAlgorithm() = default;
-  void observe_silence(uint32_t now, bool both_detectors_quiet) {
-    if (noise_observation_valid_) {
-      noise_.observe(raw_energy_, learning_, now, both_detectors_quiet, threshold_);
-    } else if (!both_detectors_quiet) {
-      noise_.interrupt();
-    }
-  }
+  CsiNoiseLearning &noise_learning() { return noise_; }
   const CsiNoiseLearning &noise_learning() const { return noise_; }
   void set_threshold(float threshold) { threshold_ = threshold; }
   void set_hold_time(uint32_t hold_ms) { hold_time_ms_ = hold_ms < kMinimumHoldMs ? kMinimumHoldMs : hold_ms; }
@@ -55,9 +49,9 @@ class ExperimentalMvsAlgorithm {
  private:
   CsiLearning learning_{};
   CsiNoiseLearning noise_{};
-  Mvs3Priority priority_{};
   bool noise_observation_valid_{false};
   float raw_energy_[kBins]{};
+  Mvs3Priority priority_{};
   float normal_jitter_{0.0f};
   float priority_jitter_{0.0f};
   bool using_priority_metric_{false};

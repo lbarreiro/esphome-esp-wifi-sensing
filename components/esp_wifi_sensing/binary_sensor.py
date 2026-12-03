@@ -7,6 +7,7 @@ from . import CONF_ESP_WIFI_SENSING_ID, ESP_WIFI_SENSING_COMPONENT_SCHEMA
 
 CONF_MOTION = "motion"
 CONF_MOTION_3 = "motion_3"
+CONF_MOTION_MVS3 = "motion_mvs3"
 CONF_TOP3 = "top3"
 
 DEPENDENCIES = ["esp_wifi_sensing"]
@@ -19,6 +20,9 @@ CONFIG_SCHEMA = cv.All(
                 device_class=DEVICE_CLASS_MOTION,
             ),
             cv.Optional(CONF_MOTION_3): binary_sensor.binary_sensor_schema(
+                device_class=DEVICE_CLASS_MOTION,
+            ),
+            cv.Optional(CONF_MOTION_MVS3): binary_sensor.binary_sensor_schema(
                 device_class=DEVICE_CLASS_MOTION,
             ),
             cv.Optional(CONF_TOP3): binary_sensor.binary_sensor_schema(),
@@ -38,6 +42,10 @@ async def to_code(config):
     if CONF_MOTION_3 in config:
         sens_3 = await binary_sensor.new_binary_sensor(config[CONF_MOTION_3])
         cg.add(parent.set_motion_3_binary_sensor(sens_3))
+
+    if CONF_MOTION_MVS3 in config:
+        sens_mvs3 = await binary_sensor.new_binary_sensor(config[CONF_MOTION_MVS3])
+        cg.add(parent.set_motion_mvs3_binary_sensor(sens_mvs3))
 
     if CONF_TOP3 in config:
         top3 = await binary_sensor.new_binary_sensor(config[CONF_TOP3])

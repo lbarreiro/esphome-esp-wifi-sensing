@@ -182,20 +182,6 @@ void ESPWiFiSensing::publish_mvs3_ha_diagnostics_(uint32_t now) {
   if (selection_changed) {
     // Freeze silence ranks for this TOP composition, using the latest
     // validated rolling-window snapshot. They must not drift every minute.
-    const bool silence_ready = silence_validated_.load(std::memory_order_acquire);
-    for (size_t i = 0; i < 3; ++i) {
-      unsigned position = 0;
-      if (silence_ready && i < count) {
-        const float quality = priority_top_silence_[i].load(std::memory_order_relaxed);
-        position = 1;
-        for (unsigned other = 0; other < 48; ++other) {
-          const float other_quality = silence_quality_[other].load(std::memory_order_relaxed);
-          if (other_quality > quality ||
-              (other_quality == quality && other < bins[i])) ++position;
-        }
-      }
-      mvs3_ha_silence_positions_[i] = static_cast<uint8_t>(position);
-    }
     if (top3_binary_sensor_ != nullptr)
       top3_binary_sensor_->publish_state(count >= 2);
     if (portadoras_top_text_sensor_ != nullptr) {
@@ -214,27 +200,21 @@ void ESPWiFiSensing::publish_mvs3_ha_diagnostics_(uint32_t now) {
   }
 
   if (top_classificacao_text_sensor_ != nullptr && (periodic || selection_changed)) {
-    // Each entry is "bin:movement(0..5)/silence_position(1..48)".
-    // Movement is the normalized candidate, not the 5/8 vote count.
-    // Silence position is diagnostic only and never affects TOP selection.
     std::string ranking;
-    for (size_t i = 0; i < count && i < 3; ++i) {
-      const float candidate = priority_top_movement_[i].load(std::memory_order_relaxed);
-      const float movement = std::max(0.0f, std::min(1.0f, candidate - 1.0f));
-      const unsigned movement_5 = static_cast<unsigned>(std::lround(movement * 5.0f));
-      char item[24]{};
-      const unsigned silence_position = mvs3_ha_silence_positions_[i];
-      if (silence_position != 0) {
-        std::snprintf(item, sizeof(item), "%u:%u/%u", static_cast<unsigned>(bins[i]),
-                      movement_5, silence_position);
-      } else {
-        std::snprintf(item, sizeof(item), "%u:%u/SEM", static_cast<unsigned>(bins[i]), movement_5);
-      }
-      if (!ranking.empty()) ranking += '-';
-      ranking += item;
+    const bool ready=silence_validated_.load(std::memory_order_acquire);
+    const uint32_t eligible=silence_top_count_.load(std::memory_order_relaxed);
+    if(!ready) ranking="PENDENTE";
+    else if(eligible==0) ranking="SEM 5/8";
+    else for(size_t i=0;i<eligible&&i<3;++i){
+      char item[32]{};
+      std::snprintf(item,sizeof(item),"%u:%u/%.2f",
+        static_cast<unsigned>(silence_top_bins_[i].load(std::memory_order_relaxed)),
+        static_cast<unsigned>(silence_top_movement_[i].load(std::memory_order_relaxed)),
+        silence_top_weights_[i].load(std::memory_order_relaxed));
+      if(!ranking.empty())ranking+="##";ranking+=item;
     }
-    if (initial || ranking != mvs3_ha_last_top_classificacao_) {
-      mvs3_ha_last_top_classificacao_ = ranking;
+    if(initial||ranking!=mvs3_ha_last_top_classificacao_){
+      mvs3_ha_last_top_classificacao_=ranking;
       top_classificacao_text_sensor_->publish_state(ranking);
     }
   }
@@ -285,7 +265,7 @@ void ESPWiFiSensing::loop() {
     ESP_LOGI(TAG, "CSI enabled");
   }
 
-  if (!this->ping_enabled_) {
+  if (!this->ping_enabled_.load(std::memory_order_relaxed)) {
     if (this->ping_started_ && this->ping_handle_ != nullptr) {
       const esp_err_t stop_err = esp_ping_stop(this->ping_handle_);
       if (stop_err != ESP_OK) {
@@ -327,17 +307,16 @@ void ESPWiFiSensing::loop() {
       const bool seen_3 = mvs_3_confirmation_seen_.load(std::memory_order_acquire);
       const uint32_t last_3 = mvs_3_last_confirmation_ms_.load(std::memory_order_relaxed);
       const bool active_3 = seen_3 && static_cast<uint32_t>(now - last_3) < motion_hold_time_ms_;
-      if (!mvs_3_initial_state_published_) {
-        motion_binary_sensor_->publish_state(false);
-        mvs_3_initial_state_published_ = true;
+      if (motion_mvs3_binary_sensor_ != nullptr && !mvs_3_initial_state_published_) {
+        motion_mvs3_binary_sensor_->publish_state(false);mvs_3_initial_state_published_=true;
       }
-      if (active_3 != mvs_3_published_state_) {
-        mvs_3_published_state_ = active_3;
-        const uint32_t route = mvs_3_last_confirmation_route_.load(std::memory_order_relaxed);
-        const char *via = route == 2 ? "GLOBAL70" : route == 1 ? "GLOBAL48" : "SEM";
-        ESP_LOGI(TAG, "ESTADO: MOVIMENTO=%s | ULTIMA_VIA=%s | RETENCAO=%u ms",
-                 active_3 ? "ON" : "OFF", via, static_cast<unsigned>(motion_hold_time_ms_));
-        motion_binary_sensor_->publish_state(active_3);
+      if(active_3!=mvs_3_published_state_){
+        mvs_3_published_state_=active_3;
+        const uint32_t route=mvs_3_last_confirmation_route_.load(std::memory_order_relaxed);
+        const char *via=route==2?"GLOBAL70":route==1?"GLOBAL48":"SEM";
+        ESP_LOGI(TAG,"MVS3 observador %s | ULTIMA_VIA=%s | RETENCAO=%u ms",
+          active_3?"ON":"OFF",via,static_cast<unsigned>(motion_hold_time_ms_));
+        if(motion_mvs3_binary_sensor_)motion_mvs3_binary_sensor_->publish_state(active_3);
       }
       if (static_cast<uint32_t>(now - learn_last_log_ms_) >= 60000U) {
         learn_last_log_ms_ = now;
@@ -401,54 +380,21 @@ void ESPWiFiSensing::loop() {
           static_cast<unsigned>(learn_discarded_.load()), static_cast<unsigned>(learn_hold_resets_.load()),
           static_cast<unsigned>(learn_gaps_.load()));
 
-        // Show the selected carriers' silence positions among all 48 bins.
-        // The raw per-bin 0..1 scores are intentionally not dumped anymore.
-        if (silence_validated_.load(std::memory_order_acquire)) {
-          ESP_LOGI(TAG, "SILENCIO: VALIDADO | MINUTOS=%u | JANELA=10MIN | TOP3_SILENCIOSAS=#%u [%.3f] #%u [%.3f] #%u [%.3f] | INTERRUPCOES=%u",
-            static_cast<unsigned>(silence_accepted_minutes_.load()),
-            static_cast<unsigned>(silence_best_bins_[0].load()), silence_best_quality_[0].load(),
-            static_cast<unsigned>(silence_best_bins_[1].load()), silence_best_quality_[1].load(),
-            static_cast<unsigned>(silence_best_bins_[2].load()), silence_best_quality_[2].load(),
-            static_cast<unsigned>(silence_interruptions_.load()));
-          char top_positions[96]{};
-          size_t used = 0;
-          const uint32_t selected_count = std::min<uint32_t>(priority_count_.load(), 3U);
-          for (uint32_t j = 0; j < selected_count; ++j) {
-            const uint32_t bin = j < 2 ? priority_bins_[j].load() : priority_third_bin_.load();
-            const float quality = silence_quality_[bin].load(std::memory_order_relaxed);
-            uint32_t position = 1;
-            for (uint32_t i = 0; i < 48; ++i)
-              if (silence_quality_[i].load(std::memory_order_relaxed) > quality ||
-                  (silence_quality_[i].load(std::memory_order_relaxed) == quality && i < bin))
-                ++position;
-            const int written = std::snprintf(top_positions + used, sizeof(top_positions) - used,
-                                              "%s#%u=%u/48", j == 0 ? "" : " ",
-                                              static_cast<unsigned>(bin),
-                                              static_cast<unsigned>(position));
-            if (written < 0 || static_cast<size_t>(written) >= sizeof(top_positions) - used) break;
-            used += static_cast<size_t>(written);
+        if(silence_validated_.load(std::memory_order_acquire)){
+          char line[192]{};size_t used=0;const uint32_t shown=std::min<uint32_t>(silence_top_count_.load(),3U);
+          for(uint32_t i=0;i<shown;++i){
+            const int n=std::snprintf(line+used,sizeof(line)-used,"%s#%u=%u/%.2f var=%.4f",i?"##":"",
+              static_cast<unsigned>(silence_top_bins_[i].load()),static_cast<unsigned>(silence_top_movement_[i].load()),
+              silence_top_weights_[i].load(),silence_top_variation_[i].load());
+            if(n<0||static_cast<size_t>(n)>=sizeof(line)-used)break;used+=static_cast<size_t>(n);
           }
-          ESP_LOGI(TAG, "SILENCIO TOP: %s", selected_count == 0 ? "TOP INATIVO" : top_positions);
-          char eligible_positions[256]{};
-          size_t eligible_used = 0;
-          for (uint32_t bin = 0; bin < 48; ++bin) {
-            const uint32_t position = silence_eligible_position_[bin].load(std::memory_order_relaxed);
-            if (position == 0) continue;
-            const int written = std::snprintf(eligible_positions + eligible_used,
-                sizeof(eligible_positions) - eligible_used, "%s#%u=%u/48",
-                eligible_used == 0 ? "" : " ", static_cast<unsigned>(bin),
-                static_cast<unsigned>(position));
-            if (written < 0 || static_cast<size_t>(written) >= sizeof(eligible_positions) - eligible_used) break;
-            eligible_used += static_cast<size_t>(written);
-          }
-          ESP_LOGI(TAG, "SILENCIO ELEGIVEIS: %s",
-                   eligible_used == 0 ? "SEM CANDIDATAS 5/8" : eligible_positions);
-        } else {
-          ESP_LOGI(TAG, "SILENCIO: PROVISORIO %u/60min | TOP3_SILENCIOSAS=PENDENTE | INTERRUPCOES=%u",
-            static_cast<unsigned>(silence_pending_minutes_.load()),
-            static_cast<unsigned>(silence_interruptions_.load()));
-          ESP_LOGI(TAG, "SILENCIO TOP: SEM CLASSIFICACAO (TOP continua com selecao atual)");
-          ESP_LOGI(TAG, "SILENCIO ELEGIVEIS: CLASSIFICACAO PENDENTE");
+          ESP_LOGI(TAG,"SILENCIO 5/8 (observacao): %s | BLOCOS=%u | PARES=%u | INTERRUPCOES=%u",
+            shown?line:"SEM CANDIDATAS 5/8",static_cast<unsigned>(silence_accepted_blocks_.load()),
+            static_cast<unsigned>(silence_pairs_.load()),static_cast<unsigned>(silence_interruptions_.load()));
+        }else{
+          ESP_LOGI(TAG,"SILENCIO PENDENTE: BLOCOS=%u/3 JANELAS_ATUAIS=%u/12 | PARES=%u | INTERRUPCOES=%u",
+            static_cast<unsigned>(silence_pending_blocks_.load()),static_cast<unsigned>(silence_valid_windows_.load()),
+            static_cast<unsigned>(silence_pairs_.load()),static_cast<unsigned>(silence_interruptions_.load()));
         }
       }
       publish_mvs3_ha_diagnostics_(now);
@@ -457,15 +403,26 @@ void ESPWiFiSensing::loop() {
     const bool seen = this->mvs_confirmation_seen_.load(std::memory_order_acquire);
     const uint32_t last = this->mvs_last_confirmation_ms_.load(std::memory_order_relaxed);
     const bool active = seen && static_cast<uint32_t>(now - last) < this->motion_hold_time_ms_;
-    if (!this->mvs_initial_state_published_ && this->motion_3_binary_sensor_ != nullptr) {
-      this->motion_3_binary_sensor_->publish_state(false);
-      this->mvs_initial_state_published_ = true;
+    if(!this->mvs_initial_state_published_&&this->motion_3_binary_sensor_){
+      this->motion_3_binary_sensor_->publish_state(false);this->mvs_initial_state_published_=true;
     }
-    if (active != this->mvs_published_state_) {
-      this->mvs_published_state_ = active;
-      ESP_LOGI(TAG, "MVS1 observer %s (hold=%u ms)", active ? "ON" : "OFF",
-               static_cast<unsigned>(this->motion_hold_time_ms_));
-      if (this->motion_3_binary_sensor_ != nullptr) this->motion_3_binary_sensor_->publish_state(active);
+    if(active!=this->mvs_published_state_){
+      this->mvs_published_state_=active;
+      ESP_LOGI(TAG,"MVS1 observer %s (hold=%u ms)",active?"ON":"OFF",static_cast<unsigned>(this->motion_hold_time_ms_));
+      if(this->motion_3_binary_sensor_)this->motion_3_binary_sensor_->publish_state(active);
+    }
+    const bool seen_3_now=this->mvs_3_confirmation_seen_.load(std::memory_order_acquire);
+    const uint32_t last_3_now=this->mvs_3_last_confirmation_ms_.load(std::memory_order_relaxed);
+    const bool selected_mvs3_active=seen_3_now&&static_cast<uint32_t>(now-last_3_now)<this->motion_hold_time_ms_;
+    const bool selected=this->mvs3_motion_source_.load(std::memory_order_relaxed)?selected_mvs3_active:active;
+    if(!this->mvs_selected_initial_published_&&this->motion_binary_sensor_){
+      this->motion_binary_sensor_->publish_state(false);this->mvs_selected_initial_published_=true;
+    }
+    if(selected!=this->mvs_selected_published_){
+      this->mvs_selected_published_=selected;
+      ESP_LOGI(TAG,"MOVIMENTO SELECIONADO=%s via=%s",selected?"ON":"OFF",
+        this->mvs3_motion_source_.load(std::memory_order_relaxed)?"MVS3":"MVS1");
+      if(this->motion_binary_sensor_)this->motion_binary_sensor_->publish_state(selected);
     }
     if (seen && last != this->mvs_last_logged_confirmation_ms_) {
       // Throttle refresh logs while retaining the actual timestamp on every confirmation.
@@ -879,38 +836,34 @@ void ESPWiFiSensing::csi_callback_(
         self->mvs_3_last_confirmation_ms_.store(self->mvs_3_algorithm_.last_motion_time(), std::memory_order_relaxed);
         self->mvs_3_confirmation_seen_.store(true, std::memory_order_release);
       }
-      if (third.observation_added) {
-        // Silent hour requires no MVS1 or MVS3 confirmation or active hold.
-        const bool primary_held = self->mvs_confirmation_seen_.load(std::memory_order_acquire) &&
-            static_cast<uint32_t>(sample_now - self->mvs_last_confirmation_ms_.load()) <
-                self->motion_hold_time_ms_;
-        const bool learned_held = self->mvs_3_confirmation_seen_.load(std::memory_order_acquire) &&
-            static_cast<uint32_t>(sample_now - self->mvs_3_last_confirmation_ms_.load()) <
-                self->motion_hold_time_ms_;
-        const bool quiet_allowed = !result.motion && !third.motion &&
-            !primary_held && !learned_held;
-        self->mvs_3_algorithm_.observe_silence(sample_now, quiet_allowed);
-        const auto &noise = self->mvs_3_algorithm_.noise_learning();
-        const uint32_t accepted = noise.accepted_minutes();
-        self->silence_pending_minutes_.store(noise.provisional_minutes(), std::memory_order_relaxed);
-        self->silence_interruptions_.store(noise.interruptions(), std::memory_order_relaxed);
-        if (accepted != self->silence_last_snapshot_minute_ ||
-            (noise.ready() && !self->silence_validated_.load(std::memory_order_relaxed))) {
-          if (noise.ready()) {
-            size_t best[3]{};
-            noise.quietest_three(best);
-            for (size_t j=0; j<3; ++j) {
-              self->silence_best_bins_[j].store(static_cast<uint32_t>(best[j]), std::memory_order_relaxed);
-              self->silence_best_quality_[j].store(noise.quality(best[j]), std::memory_order_relaxed);
-            }
-            for (size_t i=0; i<48; ++i)
-              self->silence_quality_[i].store(noise.quality(i), std::memory_order_relaxed);
-          }
-          self->silence_last_snapshot_minute_ = accepted;
-        }
-        self->silence_accepted_minutes_.store(accepted, std::memory_order_relaxed);
-        self->silence_validated_.store(noise.ready(), std::memory_order_release);
-        const auto &learn = self->mvs_3_algorithm_.learning();
+      const bool primary_held=self->mvs_confirmation_seen_.load(std::memory_order_acquire)&&
+          static_cast<uint32_t>(sample_now-self->mvs_last_confirmation_ms_.load())<self->motion_hold_time_ms_;
+      const bool learned_held=self->mvs_3_confirmation_seen_.load(std::memory_order_acquire)&&
+          static_cast<uint32_t>(sample_now-self->mvs_3_last_confirmation_ms_.load())<self->motion_hold_time_ms_;
+      const bool quiet_allowed=!result.motion&&!third.motion&&!primary_held&&!learned_held;
+      const auto &learn=self->mvs_3_algorithm_.learning();
+      auto &noise=self->mvs_3_algorithm_.noise_learning();
+      const uint32_t format=(static_cast<uint32_t>(data->rx_ctrl.sig_mode)<<24U)|
+          (static_cast<uint32_t>(data->rx_ctrl.cwb)<<16U)|
+          (static_cast<uint32_t>(data->rx_ctrl.mcs)<<8U)|static_cast<uint32_t>(data->rx_ctrl.rate);
+      noise.observe_packet(raw_256,data->mac,data->rx_ctrl.channel,format,sample_now,
+          self->ping_enabled_.load(std::memory_order_relaxed),quiet_allowed);
+      uint32_t bins[3]{};uint8_t movement[3]{};float weights[3]{},variations[3]{};
+      const size_t silence_count=noise.best_qualified_three(learn,bins,movement,weights,variations);
+      self->silence_validated_.store(noise.ready(),std::memory_order_release);
+      self->silence_pending_blocks_.store(noise.provisional_blocks(),std::memory_order_relaxed);
+      self->silence_accepted_blocks_.store(noise.accepted_blocks(),std::memory_order_relaxed);
+      self->silence_valid_windows_.store(noise.current_valid_windows(),std::memory_order_relaxed);
+      self->silence_interruptions_.store(noise.interruptions(),std::memory_order_relaxed);
+      self->silence_pairs_.store(noise.total_pairs(),std::memory_order_relaxed);
+      self->silence_top_count_.store(static_cast<uint32_t>(silence_count),std::memory_order_relaxed);
+      for(size_t i=0;i<3;++i){
+        self->silence_top_bins_[i].store(bins[i],std::memory_order_relaxed);
+        self->silence_top_movement_[i].store(movement[i],std::memory_order_relaxed);
+        self->silence_top_weights_[i].store(weights[i],std::memory_order_relaxed);
+        self->silence_top_variation_[i].store(variations[i],std::memory_order_relaxed);
+      }
+      if(third.observation_added){
         self->learn_quiet_.store(learn.quiet_blocks());
         self->learn_episodes_.store(learn.episodes());
         self->learn_rejected_.store(learn.rejected());
@@ -942,14 +895,7 @@ void ESPWiFiSensing::csi_callback_(
         self->priority_third_bin_.store(
             top_count == 3 ? static_cast<uint32_t>(self->mvs_3_algorithm_.priority_bin(2)) : 0,
             std::memory_order_relaxed);
-        // Snapshot all selected members before announcing the new TOP.
-        for (size_t j = 0; j < top_count && j < 3; ++j) {
-          const size_t selected_bin = self->mvs_3_algorithm_.priority_bin(j);
-          self->priority_top_movement_[j].store(learn.candidate(selected_bin),
-                                               std::memory_order_relaxed);
-          self->priority_top_silence_[j].store(noise.quality(selected_bin),
-                                              std::memory_order_relaxed);
-        }
+        // Silence remains diagnostic-only and never feeds MVS3 TOP selection.
         self->priority_count_.store(static_cast<uint32_t>(top_count), std::memory_order_release);
         self->learn_observations_.store(static_cast<uint32_t>(self->mvs_3_algorithm_.observation_count()));
         self->learn_window_.store(static_cast<uint32_t>(learn.episode_window_count()));
@@ -960,27 +906,6 @@ void ESPWiFiSensing::csi_callback_(
         self->learn_last_over10x_.store(learn.last_episode_over10x());
         self->learn_last_over256x_.store(learn.last_episode_over256x());
         self->learn_eligible_episodes_.store(learn.eligible_episodes());
-        if (noise.ready() &&
-            (accepted != self->silence_eligible_snapshot_minute_ ||
-             learn.eligible_episodes() != self->silence_eligible_snapshot_episodes_)) {
-          for (size_t i = 0; i < CsiLearning::kBins; ++i) {
-            const bool eligible = learn.hits(i) >= CsiLearning::kMinHits &&
-                                  learn.candidate(i) > 1.0001f;
-            unsigned position = 1;
-            if (eligible) {
-              const float quality = noise.quality(i);
-              for (size_t other = 0; other < CsiLearning::kBins; ++other) {
-                const float other_quality = noise.quality(other);
-                if (other_quality > quality ||
-                    (other_quality == quality && other < i)) ++position;
-              }
-            }
-            self->silence_eligible_position_[i].store(
-                eligible ? static_cast<uint8_t>(position) : 0, std::memory_order_relaxed);
-          }
-          self->silence_eligible_snapshot_minute_ = accepted;
-          self->silence_eligible_snapshot_episodes_ = learn.eligible_episodes();
-        }
         self->learn_skipped_episodes_.store(learn.skipped_episodes());
         self->learn_prequiet_bins_.store(learn.last_prequiet_bins());
         self->learn_transition_bins_.store(learn.last_transition_bins());

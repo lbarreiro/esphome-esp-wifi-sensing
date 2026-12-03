@@ -10,11 +10,20 @@ esphome:
   # GPIO3 LOW  -> ativa o controlo do RF switch
   # GPIO14 HIGH -> seleciona a antena externa (U.FL)
   on_boot:
-    priority: 800
-    then:
-      - output.turn_off: rf_switch_power
-      - delay: 100ms
-      - output.turn_on: rf_switch_select
+    - priority: 800
+      then:
+        - output.turn_off: rf_switch_power
+        - delay: 100ms
+        - output.turn_on: rf_switch_select
+    - priority: -100
+      then:
+        - lambda: |-
+            id(wifi_sensing).set_mvs3_motion_source(id(mvs3_motion_selected));
+        - if:
+            condition:
+              lambda: return id(mvs3_motion_selected);
+            then:
+              - script.execute: mvs1_ping_policy
 
 # Registo temporário em RAM das ativações MVS1/MVS3. Cada linha só é fechada
 # quando o respetivo sensor passa a OFF; os dados não são escritos na flash.
@@ -51,6 +60,10 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  - id: mvs3_motion_selected
+    type: bool
+    restore_value: yes
+    initial_value: 'true'
 
 # A hora local vem do Home Assistant e segue Europe/Lisbon, incluindo a hora
 # de verão. O CSV é enviado como anexo às 12:00.
@@ -165,6 +178,28 @@ output:
     pin: GPIO14
     id: rf_switch_select
 
+select:
+  - platform: template
+    name: "MVS Algoritmo Movimento"
+    id: mvs_motion_source
+    options:
+      - MVS3
+      - MVS1
+    initial_option: MVS3
+    restore_value: true
+    optimistic: true
+    set_action:
+      - lambda: |-
+          const bool use_mvs3 = (x == "MVS3");
+          id(mvs3_motion_selected) = use_mvs3;
+          id(wifi_sensing).set_mvs3_motion_source(use_mvs3);
+      - script.stop: mvs1_ping_policy
+      - if:
+          condition:
+            lambda: return id(mvs3_motion_selected);
+          then:
+            - script.execute: mvs1_ping_policy
+
 switch:
   - platform: template
     name: "MVS Router Pings"
@@ -185,23 +220,29 @@ switch:
     restore_mode: ALWAYS_OFF
 
 script:
-  # O MVS1 observa em paralelo: após ficar OFF durante 1 h, suspende os pings.
-  # Qualquer novo ON reinicia este controlo e volta a ligar os pings imediatamente.
+  # A regra horária só gere os pings quando MVS3 determina o movimento.
+  # Com MVS1 selecionado, o interruptor dos pings fica manual.
   - id: mvs1_ping_policy
     mode: restart
     then:
       - if:
           condition:
-            binary_sensor.is_on: mvs1_observer
+            lambda: return id(mvs3_motion_selected);
           then:
-            - switch.turn_on: mvs_router_pings
-          else:
-            - delay: 1h
             - if:
                 condition:
-                  binary_sensor.is_off: mvs1_observer
+                  binary_sensor.is_on: mvs1_observer
                 then:
-                  - switch.turn_off: mvs_router_pings
+                  - switch.turn_on: mvs_router_pings
+                else:
+                  - delay: 1h
+                  - if:
+                      condition:
+                        lambda: |-
+                          return id(mvs3_motion_selected) &&
+                                 !id(mvs1_observer).state;
+                      then:
+                        - switch.turn_off: mvs_router_pings
 
 binary_sensor:
   - platform: esp_wifi_sensing
@@ -218,37 +259,16 @@ binary_sensor:
                 - switch.turn_on: motion_led
               else:
                 - switch.turn_off: motion_led
-          - lambda: |-
-              auto now = id(mvs_daily_log_clock).now();
-              if (!now.is_valid()) {
-                ESP_LOGW("mvs_log", "MVS3 mudou de estado sem hora sincronizada; evento não registado");
-                return;
-              }
-              if (id(motion_detected).state) {
-                if (id(mvs3_episode_start_epoch) == 0) {
-                  id(mvs3_episode_start_epoch) = static_cast<int64_t>(now.timestamp);
-                  id(mvs3_episode_start_iso) = now.strftime("%Y-%m-%dT%H:%M:%S%z");
-                }
-                return;
-              }
-              if (id(mvs3_episode_start_epoch) == 0) return;
-              const int64_t duration = static_cast<int64_t>(now.timestamp) -
-                                       id(mvs3_episode_start_epoch);
-              if (duration >= 0) {
-                id(mvs_csv_data) += id(mvs3_episode_start_iso) + "," +
-                    now.strftime("%Y-%m-%dT%H:%M:%S%z") + ",MVS3," +
-                    std::to_string(static_cast<long long>(duration)) + "\n";
-              } else {
-                ESP_LOGW("mvs_log", "Hora recuou durante episódio MVS3; evento descartado");
-              }
-              id(mvs3_episode_start_epoch) = 0;
-              id(mvs3_episode_start_iso).clear();
     motion_3:
       id: mvs1_observer
       name: "MVS1 Observador"
       on_state:
         then:
-          - script.execute: mvs1_ping_policy
+          - if:
+              condition:
+                lambda: return id(mvs3_motion_selected);
+              then:
+                - script.execute: mvs1_ping_policy
           - lambda: |-
               auto now = id(mvs_daily_log_clock).now();
               if (!now.is_valid()) {
@@ -274,6 +294,38 @@ binary_sensor:
               }
               id(mvs1_episode_start_epoch) = 0;
               id(mvs1_episode_start_iso).clear();
+    motion_mvs3:
+      id: mvs3_observer
+      name: "MVS3 Observador"
+      internal: true
+      on_state:
+        then:
+          - lambda: |-
+              auto now = id(mvs_daily_log_clock).now();
+              if (!now.is_valid()) {
+                ESP_LOGW("mvs_log", "MVS3 mudou de estado sem hora sincronizada; evento não registado");
+                return;
+              }
+              if (id(mvs3_observer).state) {
+                if (id(mvs3_episode_start_epoch) == 0) {
+                  id(mvs3_episode_start_epoch) = static_cast<int64_t>(now.timestamp);
+                  id(mvs3_episode_start_iso) = now.strftime("%Y-%m-%dT%H:%M:%S%z");
+                }
+                return;
+              }
+              if (id(mvs3_episode_start_epoch) == 0) return;
+              const int64_t duration = static_cast<int64_t>(now.timestamp) -
+                                       id(mvs3_episode_start_epoch);
+              if (duration >= 0) {
+                id(mvs_csv_data) += id(mvs3_episode_start_iso) + "," +
+                    now.strftime("%Y-%m-%dT%H:%M:%S%z") + ",MVS3," +
+                    std::to_string(static_cast<long long>(duration)) + "\n";
+              } else {
+                ESP_LOGW("mvs_log", "Hora recuou durante episódio MVS3; evento descartado");
+              }
+              id(mvs3_episode_start_epoch) = 0;
+              id(mvs3_episode_start_iso).clear();
+  
     top3:
       name: "MVS3 TOP3"
       entity_category: diagnostic

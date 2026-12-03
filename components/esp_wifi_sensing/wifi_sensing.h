@@ -48,7 +48,7 @@ class ESPWiFiSensing : public Component {
   void set_quiet_alpha(float alpha) { this->mvs_algorithm_.set_quiet_alpha(alpha); this->mvs_3_algorithm_.set_quiet_alpha(alpha); }
   void set_quiet_update_limit(float limit) { this->mvs_algorithm_.set_quiet_update_limit(limit); this->mvs_3_algorithm_.set_quiet_update_limit(limit); }
   void set_ping_interval(uint32_t ms) { this->ping_interval_ms_ = ms; }
-  void set_ping_enabled(bool enabled) { this->ping_enabled_ = enabled; }
+  void set_ping_enabled(bool enabled) { this->ping_enabled_.store(enabled, std::memory_order_relaxed); }
   void set_motion_debounce(uint32_t debounce) { this->motion_debounce_ = debounce; }
   void set_adaptive_threshold_enabled(bool enabled) { this->adaptive_threshold_enabled_ = enabled; }
   void set_sigma_multiplier(float multiplier) { this->adaptive_baseline_.set_sigma_multiplier(multiplier); this->sigma_multiplier_ = multiplier; }
@@ -61,6 +61,8 @@ class ESPWiFiSensing : public Component {
   void set_statistics_update(uint32_t time_ms) { this->statistics_update_ms_ = time_ms; }
 
   void set_motion_3_binary_sensor(binary_sensor::BinarySensor *sensor) { motion_3_binary_sensor_ = sensor; }
+  void set_motion_mvs3_binary_sensor(binary_sensor::BinarySensor *sensor) { motion_mvs3_binary_sensor_ = sensor; }
+  void set_mvs3_motion_source(bool enabled) { mvs3_motion_source_.store(enabled, std::memory_order_relaxed); }
   void set_top3_binary_sensor(binary_sensor::BinarySensor *sensor) { top3_binary_sensor_ = sensor; }
   void set_ultima_minutos_sensor(sensor::Sensor *sensor) { ultima_minutos_sensor_ = sensor; }
   void set_portadora_mais_fraca_sensor(sensor::Sensor *sensor) { portadora_mais_fraca_sensor_ = sensor; }
@@ -117,7 +119,7 @@ class ESPWiFiSensing : public Component {
 
   bool csi_started_{false};
   bool ping_started_{false};
-  bool ping_enabled_{true};
+  std::atomic<bool> ping_enabled_{true};
   bool gain_compensation_enabled_{false};
   CsiAlgorithm selected_algorithm_{CsiAlgorithm::ABSOLUTE_SUM};
 
@@ -154,6 +156,10 @@ class ESPWiFiSensing : public Component {
   esp_ping_handle_t ping_handle_{nullptr};
 
   binary_sensor::BinarySensor *motion_3_binary_sensor_{nullptr};
+  binary_sensor::BinarySensor *motion_mvs3_binary_sensor_{nullptr};
+  std::atomic<bool> mvs3_motion_source_{true};
+  bool mvs_selected_published_{false};
+  bool mvs_selected_initial_published_{false};
   // Optional native ESPHome entities. No additional polling or MQTT needed.
   binary_sensor::BinarySensor *top3_binary_sensor_{nullptr};
   sensor::Sensor *ultima_minutos_sensor_{nullptr};
@@ -215,17 +221,16 @@ class ESPWiFiSensing : public Component {
   std::atomic<uint32_t> priority_hits_[2]{};
   std::atomic<float> priority_candidates_[2]{}, priority_weights_[2]{};
   std::atomic<bool> learn_raw_quiet_{false}, learn_held_{false};
-  // Compact noise diagnostics, copied from CSI context only on minute updates.
+  // Diagnostic-only silence snapshot, copied from CSI context for loop/HA logs.
   std::atomic<bool> silence_validated_{false};
-  std::atomic<uint32_t> silence_pending_minutes_{0}, silence_accepted_minutes_{0};
-  std::atomic<uint32_t> silence_interruptions_{0};
-  std::atomic<uint32_t> silence_best_bins_[3]{};
-  std::atomic<float> silence_best_quality_[3]{};
-  std::atomic<float> silence_quality_[48]{};
-  // Rank of each currently 5/8-qualified carrier; zero means not eligible.
-  std::atomic<uint8_t> silence_eligible_position_[48]{};
-  uint32_t silence_last_snapshot_minute_{0};
-  uint32_t silence_eligible_snapshot_minute_{0}, silence_eligible_snapshot_episodes_{0};
+  std::atomic<uint32_t> silence_pending_blocks_{0}, silence_accepted_blocks_{0};
+  std::atomic<uint32_t> silence_valid_windows_{0}, silence_interruptions_{0}, silence_pairs_{0};
+  std::atomic<uint32_t> silence_top_count_{0};
+  std::atomic<uint32_t> silence_top_bins_[3]{};
+  std::atomic<uint8_t> silence_top_movement_[3]{};
+  std::atomic<float> silence_top_weights_[3]{}, silence_top_variation_[3]{};
+  uint32_t silence_last_snapshot_blocks_{0};
+  uint32_t silence_eligible_snapshot_episodes_{0};
   uint32_t learn_last_log_ms_{0};
   EspIdfCsiDriver driver_{};
   CsiPipeline pipeline_{};
