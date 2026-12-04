@@ -168,6 +168,8 @@ class ESPWiFiSensing : public Component {
   text_sensor::TextSensor *portadoras_top_text_sensor_{nullptr};
   text_sensor::TextSensor *top_classificacao_text_sensor_{nullptr};
   std::string mvs3_ha_last_top_classificacao_{};
+  uint32_t mvs3_ha_last_silence_count_{UINT32_MAX};
+  uint32_t mvs3_ha_last_silence_bins_[3]{UINT32_MAX, UINT32_MAX, UINT32_MAX};
   uint8_t mvs3_ha_silence_positions_[3]{};
   bool mvs3_ha_initialized_{false};
   uint32_t mvs3_ha_last_periodic_ms_{0};

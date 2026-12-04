@@ -199,10 +199,22 @@ void ESPWiFiSensing::publish_mvs3_ha_diagnostics_(uint32_t now) {
     }
   }
 
-  if (top_classificacao_text_sensor_ != nullptr && (periodic || selection_changed)) {
+  if (top_classificacao_text_sensor_ != nullptr && (initial || selection_changed)) {
     std::string ranking;
     const bool ready=silence_validated_.load(std::memory_order_acquire);
     const uint32_t eligible=silence_top_count_.load(std::memory_order_relaxed);
+    uint32_t current_silence_bins[3]{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    const uint32_t shown = std::min<uint32_t>(eligible, 3U);
+    for (uint32_t i = 0; i < shown; ++i)
+      current_silence_bins[i] = silence_top_bins_[i].load(std::memory_order_relaxed);
+    bool same_silence_set = shown == mvs3_ha_last_silence_count_;
+    for (uint32_t i = 0; same_silence_set && i < shown; ++i) {
+      bool found = false;
+      for (uint32_t j = 0; j < shown; ++j)
+        found = found || current_silence_bins[i] == mvs3_ha_last_silence_bins_[j];
+      same_silence_set = found;
+    }
+    const bool silence_carriers_changed = initial || !same_silence_set;
     if(!ready) ranking="PENDENTE";
     else if(eligible==0) ranking="SEM 5/8";
     else for(size_t i=0;i<eligible&&i<3;++i){
@@ -213,8 +225,11 @@ void ESPWiFiSensing::publish_mvs3_ha_diagnostics_(uint32_t now) {
         silence_top_weights_[i].load(std::memory_order_relaxed));
       if(!ranking.empty())ranking+="##";ranking+=item;
     }
-    if(initial||ranking!=mvs3_ha_last_top_classificacao_){
-      mvs3_ha_last_top_classificacao_=ranking;
+    if (silence_carriers_changed) {
+      mvs3_ha_last_top_classificacao_ = ranking;
+      mvs3_ha_last_silence_count_ = shown;
+      for (uint32_t i = 0; i < 3; ++i)
+        mvs3_ha_last_silence_bins_[i] = current_silence_bins[i];
       top_classificacao_text_sensor_->publish_state(ranking);
     }
   }
