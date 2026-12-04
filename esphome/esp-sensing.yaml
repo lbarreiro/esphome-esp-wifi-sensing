@@ -202,6 +202,15 @@ select:
 
 switch:
   - platform: template
+    name: "external antena ESPC6"
+    id: external_antena_espc6
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - output.turn_on: rf_switch_select
+    turn_off_action:
+      - output.turn_off: rf_switch_select
+  - platform: template
     name: "MVS Router Pings"
     id: mvs_router_pings
     optimistic: true
