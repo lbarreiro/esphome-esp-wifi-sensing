@@ -87,9 +87,9 @@ the existing rolling `5/8` verified quiet-to-motion recurrence rule. At the
 end of every **new eligible movement episode**, MVS-3 chooses the two highest
 **qualified** candidates; a tie favors the lower bin index. Selection no
 longer waits for a guarded weight revision: `rev` only updates the learned
-weights. When either selected bin falls below 5/8, MVS-3 immediately replaces
-the pair if two qualified alternatives exist; otherwise the 70/30 priority is
-disabled and the ordinary weighted 48-bin detector remains active.
+weights. Existing members may be retained at 4/8 when alternatives are insufficient;
+new members must qualify at 5/8. Below the retention requirement, an invalid
+pair is replaced or priority falls back to the weighted 48-bin detector.
 A previously disabled priority automatically reactivates as soon as two
 qualify, without waiting for a revision. A single qualified bin is not enough.
 When a third eligible bin qualifies at 5/8, it joins the 70% group immediately;
@@ -181,71 +181,38 @@ bins while that group is inactive.
 
 ## Silence classification as a diagnostic
 
-Priority membership and ordering use movement candidate quality only. A new
-carrier must pass **5/8**; an existing TOP member may remain at **4/8** when
-there is no eligible replacement; below 4/8 it is removed. Movement hysteresis
-and replacement behavior remain unchanged. Silence scores and ranks are
-diagnostic only: they cannot delay a movement-qualified carrier or retain a
-carrier that has fallen below the movement continuity rule. The TOP group
-continues to receive 70% of the global decision energy.
+Silence is a separate observation-only study. It never changes learned movement
+weights, TOP membership, or the GLOBAL48/GLOBAL70 detection decision. New TOP
+members require 5/8; previously selected members may be retained at 4/8 as
+implemented in mvs3_priority.h. The silence ranking itself requires 5/8.
 
-Silence quality has an equal-weight three-component penalty:
+- Only original 256-byte CSI, with pings ON and both detectors OFF (including
+  their 120-second holds), is considered.
+- Pairs must have the same transmitter MAC, primary channel, parsed layout
+  (count and first-word-invalid flag), and on ESP32-C6 the same reception PHY
+  format, secondary channel and CSI estimate length. Truncated layouts are
+  rejected. The elapsed time must be 50–150 ms; no pair spans a window or block.
+- Each block lasts 120 seconds and contains twelve 10-second windows. At least
+  25 valid pairs are required per window; at least eight valid windows per block.
+- For each bin, a window uses the 90th percentile of relative log-amplitude
+  variation; a block uses the median of its valid windows. The median of the
+  latest three accepted blocks yields the diagnostic variation.
+- Three accepted blocks are needed to validate. They need not be consecutive.
+  Movement or disabling pings discards the in-progress block, not accepted
+  blocks. A ping transition generation prevents OFF/ON with no CSI callbacks
+  from joining two sessions. No state is written to flash.
+- Only movement-qualified bins (at least 5/8, candidate > 1.0001) are ranked by
+  measured variation, lowest first. Ties use lower index. The displayed three
+  are the quietest of these candidates. Their diagnostic weights span 1.20 to
+  1.00 across all eligible candidates (one candidate receives 1.20). They are
+  not used by the detector.
+- Logs show SILENCIO PENDENTE (blocks, windows, pairs, interruptions) until
+  validation, then SILENCIO 5/8 with per-bin rating, weight and variation.
 
-- **Frequency**: fraction of silent CSI observations with an individual peak.
-- **Intensity**: capped normalized exceedance *summed across all quiet
-  observations*, with non-peak observations contributing zero. This fixes
-  the original `intensity / peaks` defect: one extreme isolated peak
-  cannot contribute 1/3 of the total penalty by itself, but recurring
-  peaks still accumulate intensity. Each peak contribution is capped
-  at 1 before aggregation.
-- **Persistence**: fraction of observations where at least three individual
-  peaks fall within a rolling window of eight observations.
+The study measures comparable observed packets, not proof of an empty room or
+a complete RF-format guarantee. Real ESP32-C6 tests remain necessary.
 
-A noise peak is a per-bin score exceeding **half** the configured MVS movement
-threshold (4.05 for the current threshold 8.1). This *does not lower* the
-movement decision threshold; it characterizes subthreshold noise. The
-per-bin score is normalized against the existing learned quiet-energy reference.
-
-Noise data stays **provisional in RAM for 60 consecutive minute blocks**.
-The entire hour is invalidated if either detector confirms movement or
-its 120-second hold remains active, or if CSI continuity is lost. No incomplete
-hour contributes to noise ranking. Once the hour validates, the initial score
-uses only its last **10 minute blocks**. Every subsequent silent minute shifts
-the rolling window by one block and recalculates all 48 scores from scratch;
-the previous score is not blended into the new one. A block stops affecting a
-carrier as soon as it leaves the ten-minute window. After a movement
-interruption, the last **validated** reference remains while a new quiet session
-must independently complete another full hour; the new session then replaces
-the scores using its latest ten minutes. Nothing is written to flash.
-
-Priority group selection is still refreshed on new eligible movement episodes
-or movement weight revisions, not on every quiet CSI frame, avoiding silent
-top-rank churn. The silence report includes the 1-based position among all 48
-bins for each selected TOP member and for every movement-qualified candidate.
-Ties are resolved by lower bin index so each diagnostic position is unique.
-
-A **new** minute log line, without replacing existing log lines, reports:
-
-```text
-SILENCIO: PROVISORIO 17/60min | TOP3_SILENCIOSAS=PENDENTE | INTERRUPCOES=2
-SILENCIO: VALIDADO | MINUTOS=61 | JANELA=10MIN | TOP3_SILENCIOSAS=#2 [1.000] #11 [0.997] #30 [0.995] | INTERRUPCOES=2
-SILENCIO TOP: #15=4/48 #12=5/48
-SILENCIO ELEGIVEIS: #12=5/48 #15=4/48 #44=37/48
-```
-
-The displayed *silence-only* top three are the three quietest of **all 48**
-portadoras, even when they are not eligible for the 5/8 movement rule.
-Quality runs from 0 (very noisy) to 1 (quiet). Some carriers may tie;
-in that case, the lowest index wins. The first validated hour needs a
-long movement-free stretch, so initial logs can remain provisional.
-
-This feature uses roughly 24 KiB of additional RAM for provisional minute
-summaries, plus small fixed counters and scores, and no new HA entities or
-YAML settings. In the existing YAML, keep `refresh: always` when obtaining
-the branch; a new firmware compilation/install is required. Verifying movement
-performance and false-positive rates requires real tests in the room.
-
-## Five native ESPHome entities for Home Assistant
+## Native ESPHome entities for Home Assistant
 
 These optional entities use the same local CSI processing, without MQTT or
 additional CSI polling. They are published via the ordinary Home Assistant
@@ -263,17 +230,14 @@ The third selected carrier is available in the new `portadoras_top` entity.
   `GLOBAL48`, `GLOBAL70` or `SEM`.
 - `portadoras_top` (text): exact selected carrier indexes, e.g. `6,17` or
   `6,17,23`; empty when the priority group is inactive.
-- `top_classificacao` (text): selected carriers only, with
-  `bin:movement_rating_0_to_5/silence_position_1_to_48`, separated by hyphens,
-  e.g. `12:3/3-17:4/4`. Movement rating is the existing
-  normalized candidate (`candidate - 1`, clipped to 0..1) multiplied by
-  5 and rounded, not the `5/8` eligibility hit count. Silence is shown as
-  the carrier's rank among all 48 bins (1 is the quietest); it never affects
-  TOP membership. Until the first validated silence hour, the position says
-  `SEM`, e.g. `17:1/SEM-7:1/SEM`; blank with no selected TOP.
-  Silence positions are sampled from the latest validated window when the
-  TOP composition changes, then held until the next composition change.
-  Movement ratings can still refresh every 60 seconds when they change.
+- `top_classificacao` (text): up to three movement-qualified carriers ranked by
+  measured silence, formatted as `bin:movement_rating/silence_weight`, separated
+  by `##` (e.g. `12:3/1.20##17:4/1.10`). Movement rating is candidate minus one,
+  clipped to 0..1, multiplied by five and rounded. Initially `PENDENTE`; after
+  validation with no qualified carriers, `SEM 5/8`. The entity publishes on
+  initial state, first validation or changes to its own carrier membership,
+  not weight/rating changes or reordering alone. It does not depend on the
+  movement TOP composition changing. Logs retain current diagnostic values.
 - `portadora_mais_fraca` (numeric): the weakest current **candidate** index
   among all 48, identical to `MIN/MAX: PIOR=#...` in the existing log.
   Unknown until first CSI observation after boot.

@@ -182,6 +182,50 @@ int main() {
   silence.observe_packet(quiet_packet, quiet_mac, 1, 0x010000,
                          480100, false, true);
   assert(silence.accepted_blocks() == accepted_before_pause);
+  // Pair validity and OFF->ON without intervening packets.
+  CsiNoiseLearning pairs;
+  const uint8_t other_mac[6] = {0, 1, 2, 3, 4, 6};
+  auto observe_pair = [&](uint32_t t, const uint8_t *mac, uint8_t channel,
+                          uint32_t format, uint32_t generation) {
+    pairs.observe_packet(quiet_packet, mac, channel, format, t, true, true, generation);
+  };
+  observe_pair(0, quiet_mac, 1, 1, 1);
+  observe_pair(100, quiet_mac, 1, 1, 1);
+  assert(pairs.total_pairs()==1);
+  observe_pair(200, other_mac, 1, 1, 1);
+  observe_pair(300, other_mac, 6, 1, 1);
+  observe_pair(400, other_mac, 6, 2, 1);
+  observe_pair(600, other_mac, 6, 2, 1); // too late
+  observe_pair(620, other_mac, 6, 2, 1); // too early
+  assert(pairs.total_pairs()==1);
+  observe_pair(700, other_mac, 6, 2, 1);
+  assert(pairs.total_pairs()==2);
+  observe_pair(800, other_mac, 6, 2, 3); // OFF and ON, no CSI in between
+  assert(pairs.total_pairs()==2 && pairs.interruptions()==1);
+  observe_pair(900, other_mac, 6, 2, 3);
+  assert(pairs.total_pairs()==3);
+  quiet_packet.truncated=true;
+  observe_pair(1000, other_mac, 6, 2, 3);
+  quiet_packet.truncated=false;
+  observe_pair(1100, other_mac, 6, 2, 3);
+  assert(pairs.total_pairs()==3);
+  // Already accepted quiet blocks survive a ping generation change.
+  CsiNoiseLearning distributed;
+  for (uint32_t t=0;t<=360000;t+=100)
+    distributed.observe_packet(quiet_packet,quiet_mac,1,1,t,true,true,1);
+  assert(distributed.ready() && distributed.accepted_blocks()==3);
+  distributed.observe_packet(quiet_packet,quiet_mac,1,1,360100,true,true,3);
+  assert(distributed.accepted_blocks()==3 && distributed.interruptions()==1);
+  // HA: initial/PENDING -> validated (even no qualified bins), set changes
+  // publish; mere reordering of the same bins does not.
+  const uint32_t empty_bins[3]{};
+  const uint32_t ab[3]{1,2,0}, ba[3]{2,1,0}, ac[3]{1,3,0};
+  assert(silence_publication_changed(false,UINT32_MAX,empty_bins,false,0,empty_bins));
+  assert(silence_publication_changed(false,0,empty_bins,true,0,empty_bins));
+  assert(!silence_publication_changed(true,0,empty_bins,true,0,empty_bins));
+  assert(silence_publication_changed(true,0,empty_bins,true,2,ab));
+  assert(!silence_publication_changed(true,2,ab,true,2,ba));
+  assert(silence_publication_changed(true,2,ab,true,2,ac));
   Mvs3Priority movement_ranked;
   assert(movement_ranked.refresh(varied));
   size_t expected_movement[3]{};

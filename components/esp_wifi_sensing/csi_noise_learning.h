@@ -7,6 +7,20 @@
 #include "csi_learning.h"
 #include "csi_parser.h"
 namespace esphome { namespace esp_wifi_sensing {
+// Publish once on readiness or membership change, not changes to ranking,
+ // movement ratings or silence weights alone.
+inline bool silence_publication_changed(bool old_ready, uint32_t old_count,
+    const uint32_t (&old_bins)[3], bool ready, uint32_t count,
+    const uint32_t (&bins)[3]) {
+  if (old_ready != ready || old_count != count) return true;
+  for (uint32_t i = 0; i < count; ++i) {
+    bool found = false;
+    for (uint32_t j = 0; j < old_count; ++j) found = found || bins[i] == old_bins[j];
+    if (!found) return true;
+  }
+  return false;
+}
+
 class CsiNoiseLearning {
  public:
   static constexpr size_t kBins=CsiLearning::kBins, kWindows=12, kMaxPairs=128;
@@ -20,8 +34,12 @@ class CsiNoiseLearning {
   uint32_t total_pairs() const { return total_pairs_; }
 
   void observe_packet(const ParsedCsiPacket &packet,const uint8_t *mac,uint8_t channel,uint32_t format,
-                      uint32_t now,bool pings_enabled,bool room_quiet) {
-    if(!pings_enabled){pause_();return;}
+                      uint32_t now,bool pings_enabled,bool room_quiet,uint32_t ping_generation=0) {
+    // Even OFF->ON with no CSI callbacks invalidates the partial block.
+    if (ping_generation_seen_ && ping_generation != last_ping_generation_) interrupt();
+    last_ping_generation_ = ping_generation;
+    ping_generation_seen_ = true;
+    if(!pings_enabled){interrupt();return;}
     if(!room_quiet){interrupt();return;}
     float frame[kBins]{};
     if(mac==nullptr||!make_frame_(packet,frame)){have_previous_=false;return;}
@@ -33,7 +51,9 @@ class CsiNoiseLearning {
     if(!same){remember_(frame,mac,channel,format,now);return;}
     if(dt<kPairMinMs)return;
     if(dt>kPairMaxMs){remember_(frame,mac,channel,format,now);return;}
-    if(static_cast<uint32_t>(previous_ms_-block_started_ms_)>=kBlockMs){
+    // A pair belongs to a single 10 s window of the current block.
+    const uint32_t previous_elapsed = static_cast<uint32_t>(previous_ms_-block_started_ms_);
+    if(previous_elapsed>=kBlockMs || previous_elapsed/kWindowMs!=current_window_){
       remember_(frame,mac,channel,format,now);return;
     }
     if(pair_count_<kMaxPairs){
@@ -86,8 +106,10 @@ class CsiNoiseLearning {
   uint32_t accepted_blocks_{0},interruptions_{0},total_pairs_{0},block_started_ms_{0};
   uint32_t current_window_{0},current_valid_windows_{0},history_next_{0},history_count_{0};
   bool have_previous_{false},block_started_{false};
+  bool ping_generation_seen_{false};
+  uint32_t last_ping_generation_{0};
   static bool make_frame_(const ParsedCsiPacket&p,float (&f)[kBins]){
-    if(!p.layout_supported||p.count<kBins)return false;
+    if(!p.layout_supported||p.truncated||p.count<kBins||p.count>ParsedCsiPacket::kMaxSubcarriers)return false;
     float sums[kBins]{};uint16_t counts[kBins]{};
     for(size_t i=0;i<p.count;++i){const size_t b=(i*kBins)/p.count;sums[b]+=std::log1pf(p.subcarriers[i].amplitude);++counts[b];}
     for(size_t i=0;i<kBins;++i){if(!counts[i])return false;f[i]=sums[i]/static_cast<float>(counts[i]);}

@@ -48,7 +48,12 @@ class ESPWiFiSensing : public Component {
   void set_quiet_alpha(float alpha) { this->mvs_algorithm_.set_quiet_alpha(alpha); this->mvs_3_algorithm_.set_quiet_alpha(alpha); }
   void set_quiet_update_limit(float limit) { this->mvs_algorithm_.set_quiet_update_limit(limit); this->mvs_3_algorithm_.set_quiet_update_limit(limit); }
   void set_ping_interval(uint32_t ms) { this->ping_interval_ms_ = ms; }
-  void set_ping_enabled(bool enabled) { this->ping_enabled_.store(enabled, std::memory_order_relaxed); }
+  void set_ping_enabled(bool enabled) {
+    // One atomic word: parity is ON/OFF, upper bits identify transitions.
+    uint32_t previous = this->ping_state_.load();
+    while (((previous & 1U) != 0U) != enabled &&
+           !this->ping_state_.compare_exchange_weak(previous, previous + 1U)) {}
+  }
   void set_motion_debounce(uint32_t debounce) { this->motion_debounce_ = debounce; }
   void set_adaptive_threshold_enabled(bool enabled) { this->adaptive_threshold_enabled_ = enabled; }
   void set_sigma_multiplier(float multiplier) { this->adaptive_baseline_.set_sigma_multiplier(multiplier); this->sigma_multiplier_ = multiplier; }
@@ -119,7 +124,7 @@ class ESPWiFiSensing : public Component {
 
   bool csi_started_{false};
   bool ping_started_{false};
-  std::atomic<bool> ping_enabled_{true};
+  std::atomic<uint32_t> ping_state_{1};
   bool gain_compensation_enabled_{false};
   CsiAlgorithm selected_algorithm_{CsiAlgorithm::ABSOLUTE_SUM};
 
@@ -168,6 +173,7 @@ class ESPWiFiSensing : public Component {
   text_sensor::TextSensor *portadoras_top_text_sensor_{nullptr};
   text_sensor::TextSensor *top_classificacao_text_sensor_{nullptr};
   std::string mvs3_ha_last_top_classificacao_{};
+  bool mvs3_ha_last_silence_ready_{false};
   uint32_t mvs3_ha_last_silence_count_{UINT32_MAX};
   uint32_t mvs3_ha_last_silence_bins_[3]{UINT32_MAX, UINT32_MAX, UINT32_MAX};
   uint8_t mvs3_ha_silence_positions_[3]{};
@@ -224,6 +230,7 @@ class ESPWiFiSensing : public Component {
   std::atomic<float> priority_candidates_[2]{}, priority_weights_[2]{};
   std::atomic<bool> learn_raw_quiet_{false}, learn_held_{false};
   // Diagnostic-only silence snapshot, copied from CSI context for loop/HA logs.
+  std::atomic<uint32_t> silence_snapshot_version_{0};
   std::atomic<bool> silence_validated_{false};
   std::atomic<uint32_t> silence_pending_blocks_{0}, silence_accepted_blocks_{0};
   std::atomic<uint32_t> silence_valid_windows_{0}, silence_interruptions_{0}, silence_pairs_{0};
