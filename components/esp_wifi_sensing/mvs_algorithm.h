@@ -51,6 +51,10 @@ class MvsAlgorithm {
   size_t total_observations_{0};
 
   float previous_profile_[kBins]{};
+  // CSI continuity guard for MVS1: detect long gaps and packet-layout changes.
+  bool packet_seen_{false};
+  uint32_t last_packet_ms_{0};
+  size_t last_packet_count_{0};
   bool have_previous_profile_{false};
   float quiet_jitter_{0.02f};
   uint32_t quiet_samples_{0};

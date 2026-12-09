@@ -8,9 +8,9 @@ Both detectors use the existing Wi-Fi CSI radio and the same ping session.
 No additional ping traffic is created.
 
 1. **MVS1 / MVS-256 reference (`motion`)**: the existing gain-compensation
-   pipeline and existing parser feed a private `MvsAlgorithm` instance with
-   its own temporal profile, quiet jitter, confirmation filter, and ON hold.
-   The reference algorithm implementation (`mvs_algorithm.h/.cpp`) is unchanged.
+   pipeline and parser feed a private `MvsAlgorithm` instance with its own
+   temporal profile, quiet jitter, confirmation filter, and ON hold. Its
+   discontinuity protection is documented in the MVS1 section below.
 2. **MVS-3 / MVS-256 learned (`motion_3`)**: a separate `CsiParser` parses
    the original 256-byte CSI packet before optional gain compensation.
    A separate `ExperimentalMvsAlgorithm` instance owns its own observation
@@ -28,6 +28,26 @@ The unused **MVS2 / CSI-128 comparison detector has been removed**: no parser
 instance, algorithm instance, state, binary sensor, or 128-byte comparison
 processing remains. A passive packet-length counter for 128-byte CSI may still
 appear in INFO logs; it is a diagnostic counter, not a detector.
+
+## MVS1: proteção contra interrupções CSI
+
+This MVS1-only guard prevents a long CSI pause or a change in parsed
+subcarrier count from being interpreted as a movement peak.
+
+- A discontinuity is detected when the time since the previous supported CSI
+  packet exceeds `max(2000 ms, 3 × update_interval)`, or when the parsed
+  subcarrier count changes. With the current 100 ms update interval, the gap
+  limit is 2 seconds.
+- On a discontinuity, MVS1 discards the partial observation accumulator,
+  previous temporal profile, confirmation-filter history, and cached score.
+- The first complete observation after the discontinuity seeds a fresh
+  temporal profile. It is not evaluated as movement and is not added to the
+  quiet-baseline calibration.
+- The MVS1 threshold, confirmation count, and configured ON hold are unchanged.
+  MVS3 processing and its learning state are not modified by this guard.
+
+This is separate from MVS3's own CSI discontinuity handling: each detector
+resets only its private temporal state.
 
 ## MVS-3 learning
 
