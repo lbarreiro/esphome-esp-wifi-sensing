@@ -510,20 +510,20 @@ int main() {
   quiet(wrap,clock,400); assert(wrap.ready());
 
   // Startup requires elapsed time AND samples and resists a short burst.
-  MvsStartupCalibration startup, independent, sparse, restarted, wrapped;
+  MvsStartupCalibration startup, independent, sparse_startup, restarted, wrapped;
   startup.set_samples(20);
   float q=0.02f, other_q=0.02f, sparse_q=0.02f, reset_q=0.02f, wrap_q=0.02f;
   for (uint32_t t=0;t<=600;++t) {
     bool ready = startup.observe(t<100 ? 1.0f : 0.01f,t*100,q);
     assert(ready==(t==600));
     independent.observe(0.03f,t*100,other_q);
-    if(t<300) sparse.observe(0.01f,t*1000,sparse_q);
+    if(t<300) sparse_startup.observe(0.01f,t*1000,sparse_q);
     if(t==300) restarted.discontinuity();
     restarted.observe(0.01f,t*100,reset_q);
     wrapped.observe(0.01f,UINT32_MAX-30000U+t*100U,wrap_q);
   }
   assert(std::fabs(q-0.01f)<1e-6f && std::fabs(other_q-0.03f)<1e-6f);
-  assert(!sparse.ready() && !restarted.ready() && wrapped.ready());
+  assert(!sparse_startup.ready() && !restarted.ready() && wrapped.ready());
   for(uint32_t t=601;t<=900;++t) restarted.observe(0.01f,t*100,reset_q);
   assert(restarted.ready());
   MvsAlgorithm boot_primary; ExperimentalMvsAlgorithm boot_third;
@@ -541,6 +541,47 @@ int main() {
   }
   assert(boot_primary.calibration_ready() && boot_third.calibration_ready());
   assert(detected_primary && detected_third);
+  // MVS1 must be able to wake the pings from naturally sparse valid CSI.
+  // Identical 3-second gaps in active mode must still reset the profile.
+  {
+    MvsAlgorithm passive, active;
+    ParsedCsiPacket p{}; p.layout_supported=true; p.count=48;
+    for(size_t i=0;i<48;++i) p.subcarriers[i].amplitude=std::expm1(2.0f);
+    for(uint32_t tick=0;tick<=650;++tick) {
+      passive.process(p,tick*100U);
+      active.process(p,tick*100U);
+    }
+    assert(passive.calibration_ready() && active.calibration_ready());
+    bool passive_detected=false;
+    for(uint32_t j=0;j<10;++j) {
+      for(size_t i=0;i<48;++i) {
+        const float delta=((i%2)==(j%2)) ? 0.6f : -0.6f;
+        p.subcarriers[i].amplitude=std::expm1(2.0f+delta);
+      }
+      const uint32_t time=68000U+j*3000U;
+      const auto a=active.process(p,time,true);
+      const auto b=passive.process(p,time,false);
+      assert(!a.motion);
+      if(j<4) assert(!b.motion);
+      passive_detected |= b.motion;
+    }
+    assert(passive_detected && passive.calibration_ready());
+    const uint32_t last=passive.last_motion_time();
+    // Transition back to active must not renew the hold from a mode-change
+    // transient or discard an already completed startup calibration.
+    passive.process(p,98000U,true);
+    passive.process(p,98100U,true);
+    assert(passive.calibration_ready());
+    assert(passive.last_motion_time()==last);
+    // A changed layout remains a discontinuity even when pings are OFF.
+    MvsAlgorithm layout;
+    for(uint32_t tick=0;tick<=650;++tick) layout.process(p,tick*100U);
+    for(uint32_t j=0;j<8;++j) {
+      p.count=(j%2==0)?48:49;
+      assert(!layout.process(p,68000U+j*3000U,false).motion);
+    }
+    assert(layout.calibration_ready());
+  }
   // Exercise actual C++ MVS-3 with neutral weights against the reference.
   MvsAlgorithm primary; ExperimentalMvsAlgorithm third;
   ParsedCsiPacket packet{}; packet.layout_supported=true; packet.count=48;

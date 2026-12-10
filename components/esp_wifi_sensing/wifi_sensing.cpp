@@ -833,7 +833,8 @@ void ESPWiFiSensing::csi_callback_(
       self->mvs_last_accepted_ms_.store(sample_now, std::memory_order_relaxed);
     else
       self->mvs_rejected_packets_.fetch_add(1, std::memory_order_relaxed);
-    const MvsResult result = self->mvs_algorithm_.process(parsed_packet, sample_now);
+    const MvsResult result = self->mvs_algorithm_.process(parsed_packet, sample_now,
+        (self->ping_state_.load() & 1U) != 0U);
     if (result.observation_added) self->mvs_last_observation_ms_.store(sample_now, std::memory_order_relaxed);
     // Only actual confirmed detections refresh the hold, never stale CSI state.
     if (result.motion) {

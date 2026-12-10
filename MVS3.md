@@ -51,10 +51,16 @@ Older YAML values below 600 are clamped; larger values still require at least
 This MVS1-only guard prevents a long CSI pause or a change in parsed
 subcarrier count from being interpreted as a movement peak.
 
-- A discontinuity is detected when the time since the previous supported CSI
-  packet exceeds `max(2000 ms, 3 × update_interval)`, or when the parsed
-  subcarrier count changes. With the current 100 ms update interval, the gap
-  limit is 2 seconds.
+- With router pings ON, a discontinuity is detected when the time since the
+  previous supported CSI packet exceeds `max(2000 ms, 3 × update_interval)`.
+  At 100 ms the gap limit is 2 seconds.
+- With pings OFF, MVS1 retains its temporal profile and confirmation history
+  across sparse CSI arrivals so it can wake the router pings. A change of
+  parsed subcarrier count or active/passive mode still resets the profile.
+  No additional CSI formats are accepted. Passive detection depends on
+  valid ambient packets and may be slower or more susceptible to RF changes.
+  Boot calibration still requires 600 observations and 60 seconds; starting
+  with pings ON is recommended.
 - On a discontinuity, MVS1 discards the partial observation accumulator,
   previous temporal profile, confirmation-filter history, and cached score.
 - The first complete observation after the discontinuity seeds a fresh

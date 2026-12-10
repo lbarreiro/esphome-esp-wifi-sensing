@@ -54,7 +54,7 @@ class MvsAlgorithm {
  public:
   void set_threshold(float threshold) { threshold_ = threshold; }
   void set_hold_time(uint32_t hold_ms) { hold_time_ms_ = hold_ms < kMinimumHoldMs ? kMinimumHoldMs : hold_ms; }
-  MvsResult process(const ParsedCsiPacket &packet, uint32_t now_ms);
+  MvsResult process(const ParsedCsiPacket &packet, uint32_t now_ms, bool pings_enabled = true);
   bool motion_state() const { return motion_state_; }
   uint32_t last_motion_time() const { return last_motion_time_; }
   size_t observation_count() const { return total_observations_; }
@@ -84,8 +84,9 @@ class MvsAlgorithm {
   size_t total_observations_{0};
 
   float previous_profile_[kBins]{};
-  // CSI continuity guard for MVS1: detect long gaps and packet-layout changes.
+  // Active CSI has a regular cadence; passive CSI can have long gaps.
   bool packet_seen_{false};
+  bool last_pings_enabled_{true};
   uint32_t last_packet_ms_{0};
   size_t last_packet_count_{0};
   bool have_previous_profile_{false};

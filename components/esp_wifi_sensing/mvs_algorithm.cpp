@@ -8,14 +8,17 @@ constexpr float JITTER_EPSILON = 1.0e-4f;
 constexpr float QUIET_FLOOR = 0.003f;
 }  // namespace
 
-MvsResult MvsAlgorithm::process(const ParsedCsiPacket &packet, uint32_t now_ms) {
-  // A CSI pause or packet-layout change breaks temporal continuity. Never
-  // compare the next observation with a profile from before that discontinuity.
+MvsResult MvsAlgorithm::process(const ParsedCsiPacket &packet, uint32_t now_ms, bool pings_enabled) {
+  // With pings ON, long gaps break the expected sampling cadence. With
+  // pings OFF, naturally sparse CSI is the only wake-up signal: retain the
+  // temporal profile and confirmation window across those gaps.
+  // Never mix packet layouts or observations across active/passive transitions.
   if (packet.layout_supported && packet.count >= kBins) {
     const bool discontinuity = packet_seen_ &&
-        (static_cast<uint32_t>(now_ms - last_packet_ms_) >
-             std::max<uint32_t>(2000U, update_interval_ms_ * 3U) ||
-         packet.count != last_packet_count_);
+        ((pings_enabled && static_cast<uint32_t>(now_ms - last_packet_ms_) >
+             std::max<uint32_t>(2000U, update_interval_ms_ * 3U)) ||
+         packet.count != last_packet_count_ ||
+         pings_enabled != last_pings_enabled_);
     if (discontinuity) {
       startup_.discontinuity();
       have_previous_profile_ = false;
@@ -26,6 +29,7 @@ MvsResult MvsAlgorithm::process(const ParsedCsiPacket &packet, uint32_t now_ms) 
       last_score_ = 0.0f;
     }
     packet_seen_ = true;
+    last_pings_enabled_ = pings_enabled;
     last_packet_ms_ = now_ms;
     last_packet_count_ = packet.count;
   }
