@@ -8,6 +8,7 @@ class RadarModel:
     """Executable behavioural model of the C++ jitter/filter/hold pipeline at 10 Hz."""
     def __init__(self, threshold=9.5):
         self.threshold=threshold; self.prev=None; self.quiet=.02; self.qn=0
+        self.startup=[]; self.first_tick=None
         self.window=[0]*WINDOW; self.pos=0; self.hits=0
         self.active=False; self.last=-10**9
     def step(self, frame, tick):
@@ -18,8 +19,12 @@ class RadarModel:
         jitter=(sum((a-b)**2 for a,b in zip(profile,self.prev))/BINS+1e-4)**.5
         self.prev=profile
         score=2.0*jitter/max(self.quiet,.003)
-        if self.qn<20:
-            self.quiet+=(jitter-self.quiet)/(self.qn+1); self.quiet=max(self.quiet,.003); self.qn+=1
+        if self.qn<600:
+            if self.first_tick is None: self.first_tick=tick
+            self.startup.append(jitter)
+            if len(self.startup)>=600 and tick-self.first_tick>=600:
+                self.quiet=max(sorted(self.startup[-600:])[299],.003)
+                self.qn=600
             return False,score
         if self.active and tick-self.last>=HOLD:
             self.active=False; self.window=[0]*WINDOW; self.hits=0; self.pos=0
@@ -40,6 +45,7 @@ def frame(t, motion=0.0, static=0.0, common=0.0, noise=.002, drift=0.0):
 
 def run(n=5000, fn=lambda t:{}):
     d=RadarModel(); states=[]; scores=[]
+    for t in range(-602,0): d.step(frame(t),t)
     for t in range(n):
         s,score=d.step(frame(t,**fn(t)),t); states.append(s); scores.append(score)
     return states,scores
@@ -113,7 +119,7 @@ def test_native_ha_diagnostics_show_study_only_silence_scores():
 
 def test_fixed_renewal_two_peaks():
     model=RadarModel()
-    model.qn=20
+    model.qn=600
     model.active=True
     model.last=10
     model.window=[0]*WINDOW
@@ -126,3 +132,12 @@ def test_cpp_renewal_and_expiry_order():
     src=Path("components/esp_wifi_sensing/mvs_algorithm.cpp").read_text()
     assert "this->motion_state_ ? 2 : this->filter_count_" in src
     assert src.count("now_ms - this->last_motion_time_") == 1
+
+
+def test_startup_rejects_short_motion_burst():
+    model=RadarModel()
+    for t in range(602):
+        active,_=model.step(frame(t,motion=.5 if t<100 else 0),t)
+        assert not active
+    assert model.qn==600 and model.quiet<.02
+    assert any(model.step(frame(t,motion=.5),t)[0] for t in range(602,650))

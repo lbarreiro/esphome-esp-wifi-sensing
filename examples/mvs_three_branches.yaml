@@ -35,7 +35,7 @@ esp_wifi_sensing:
   filter_window: 8
   filter_count: 3
   update_interval: 100ms
-  quiet_boot_samples: 20
+  quiet_boot_samples: 600
   quiet_alpha: 0.01
   quiet_update_limit: 3.0
   motion_hold_time: 120s

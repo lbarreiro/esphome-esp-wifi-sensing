@@ -18,6 +18,38 @@ struct MvsResult {
   size_t observation_count{0};
 };
 
+// Private startup calibration per detector. The median resists short bursts
+// without imposing a fixed absolute RF-noise cutoff on different rooms.
+class MvsStartupCalibration {
+ public:
+  static constexpr uint32_t kMinSamples = 600;
+  static constexpr uint32_t kMinDurationMs = 60000;
+
+  void set_samples(uint32_t count) { required_ = std::max(count, kMinSamples); }
+  bool ready() const { return ready_; }
+  void discontinuity() {
+    if (!ready_) { count_ = 0; next_ = 0; started_ = false; }
+  }
+  bool observe(float jitter, uint32_t now, float &reference) {
+    if (ready_ || !std::isfinite(jitter) || jitter < 0.0f) return ready_;
+    if (!started_) { started_ = true; first_ms_ = now; }
+    samples_[next_] = jitter;
+    next_ = (next_ + 1U) % kMinSamples;
+    if (count_ < UINT32_MAX) ++count_;
+    if (count_ < required_ ||
+        static_cast<uint32_t>(now - first_ms_) < kMinDurationMs) return false;
+    float *mid = samples_ + (kMinSamples - 1U) / 2U;
+    std::nth_element(samples_, mid, samples_ + kMinSamples);
+    reference = std::max(*mid, 0.003f);
+    ready_ = true;
+    return true;
+  }
+ private:
+  float samples_[kMinSamples]{};
+  uint32_t required_{kMinSamples}, count_{0}, next_{0}, first_ms_{0};
+  bool started_{false}, ready_{false};
+};
+
 class MvsAlgorithm {
  public:
   void set_threshold(float threshold) { threshold_ = threshold; }
@@ -32,7 +64,8 @@ class MvsAlgorithm {
   void set_filter_window(size_t count) { filter_window_ = count; clear_filter_(); }
   void set_filter_count(uint8_t count) { filter_count_ = count; clear_filter_(); }
   void set_update_interval(uint32_t ms) { update_interval_ms_ = ms; }
-  void set_quiet_boot_samples(uint32_t count) { quiet_boot_samples_ = count; }
+  void set_quiet_boot_samples(uint32_t count) { startup_.set_samples(count); }
+  bool calibration_ready() const { return startup_.ready(); }
   void set_quiet_alpha(float alpha) { quiet_alpha_ = alpha; }
   void set_quiet_update_limit(float limit) { quiet_update_limit_ = limit; }
   static constexpr uint32_t kMinimumHoldMs = 120000;
@@ -57,13 +90,12 @@ class MvsAlgorithm {
   size_t last_packet_count_{0};
   bool have_previous_profile_{false};
   float quiet_jitter_{0.02f};
-  uint32_t quiet_samples_{0};
+  MvsStartupCalibration startup_{};
 
   bool filter_[kMaxFilterWindow]{};
   size_t filter_window_{8};
   uint8_t filter_count_{3};
   uint32_t update_interval_ms_{100};
-  uint32_t quiet_boot_samples_{20};
   float quiet_alpha_{0.01f};
   float quiet_update_limit_{3.0f};
   size_t filter_next_{0};

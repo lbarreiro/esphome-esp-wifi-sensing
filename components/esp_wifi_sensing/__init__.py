@@ -54,7 +54,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_FILTER_WINDOW, default=8): cv.int_range(min=1, max=64),
         cv.Optional(CONF_FILTER_COUNT, default=3): cv.int_range(min=1, max=64),
         cv.Optional(CONF_UPDATE_INTERVAL, default="100ms"): cv.positive_time_period_milliseconds,
-        cv.Optional(CONF_QUIET_BOOT_SAMPLES, default=20): cv.int_range(min=1, max=65535),
+        cv.Optional(CONF_QUIET_BOOT_SAMPLES, default=600): cv.int_range(min=1, max=65535),
         cv.Optional(CONF_QUIET_ALPHA, default=0.01): cv.float_range(min=0.000001, max=1.0),
         cv.Optional(CONF_QUIET_UPDATE_LIMIT, default=3.0): cv.positive_float,
         cv.Optional(CONF_PING_INTERVAL, default="100ms"): cv.positive_time_period_milliseconds,

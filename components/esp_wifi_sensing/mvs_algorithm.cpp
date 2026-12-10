@@ -17,6 +17,7 @@ MvsResult MvsAlgorithm::process(const ParsedCsiPacket &packet, uint32_t now_ms) 
              std::max<uint32_t>(2000U, update_interval_ms_ * 3U) ||
          packet.count != last_packet_count_);
     if (discontinuity) {
+      startup_.discontinuity();
       have_previous_profile_ = false;
       accumulator_count_ = 0;
       timing_started_ = false;
@@ -31,13 +32,13 @@ MvsResult MvsAlgorithm::process(const ParsedCsiPacket &packet, uint32_t now_ms) 
 
   float frame[kBins]{};
   if (!this->make_frame_(packet, frame)) {
-    return MvsResult{this->quiet_samples_ >= this->quiet_boot_samples_, this->motion_state_, this->last_score_, false,
+    return MvsResult{this->startup_.ready(), this->motion_state_, this->last_score_, false,
                      this->total_observations_};
   }
 
   float observation[kBins]{};
   if (!this->make_observation_(frame, now_ms, observation)) {
-    return MvsResult{this->quiet_samples_ >= this->quiet_boot_samples_, this->motion_state_, this->last_score_, false,
+    return MvsResult{this->startup_.ready(), this->motion_state_, this->last_score_, false,
                      this->total_observations_};
   }
   this->total_observations_++;
@@ -46,10 +47,7 @@ MvsResult MvsAlgorithm::process(const ParsedCsiPacket &packet, uint32_t now_ms) 
   const float jitter = this->temporal_jitter_(observation);
   // The first observation after a discontinuity seeds a new profile only. It
   // cannot confirm movement or update the quiet baseline.
-  if (!had_profile && this->total_observations_ > 1) {
-    return MvsResult{false, false, 0.0f, true, this->total_observations_};
-  }
-  if (!this->have_previous_profile_) {
+  if (!had_profile) {
     return MvsResult{false, false, 0.0f, true, this->total_observations_};
   }
 
@@ -58,13 +56,13 @@ MvsResult MvsAlgorithm::process(const ParsedCsiPacket &packet, uint32_t now_ms) 
   // jitter floor so the existing threshold remains a dimensionless sensitivity.
   this->last_score_ = 2.0f * jitter / std::max(this->quiet_jitter_, QUIET_FLOOR);
 
-  if (this->quiet_samples_ < this->quiet_boot_samples_) {
-    this->quiet_jitter_ += (jitter - this->quiet_jitter_) / static_cast<float>(this->quiet_samples_ + 1);
-    this->quiet_jitter_ = std::max(this->quiet_jitter_, QUIET_FLOOR);
-    this->quiet_samples_++;
-    this->clear_filter_();
-    return MvsResult{this->quiet_samples_ >= this->quiet_boot_samples_, false, this->last_score_, true,
-                     this->total_observations_};
+  if (!startup_.ready()) {
+    if (startup_.observe(jitter, now_ms, quiet_jitter_)) {
+      last_score_ = 0.0f;
+    }
+    clear_filter_();
+    // Never classify motion or train carrier weights during startup.
+    return MvsResult{startup_.ready(), false, last_score_, true, total_observations_};
   }
 
   // The ESPHome loop can expire the published ON state even when CSI is absent.

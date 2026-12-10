@@ -859,7 +859,9 @@ void ESPWiFiSensing::csi_callback_(
           static_cast<uint32_t>(sample_now-self->mvs_last_confirmation_ms_.load())<self->motion_hold_time_ms_;
       const bool learned_held=self->mvs_3_confirmation_seen_.load(std::memory_order_acquire)&&
           static_cast<uint32_t>(sample_now-self->mvs_3_last_confirmation_ms_.load())<self->motion_hold_time_ms_;
-      const bool quiet_allowed=!result.motion&&!third.motion&&!primary_held&&!learned_held;
+      const bool quiet_allowed=self->mvs_algorithm_.calibration_ready() &&
+          self->mvs_3_algorithm_.calibration_ready() &&
+          !result.motion&&!third.motion&&!primary_held&&!learned_held;
       const auto &learn=self->mvs_3_algorithm_.learning();
       auto &noise=self->mvs_3_algorithm_.noise_learning();
       // 256-byte path only. Include parser layout and the C6 PHY metadata

@@ -29,6 +29,23 @@ instance, algorithm instance, state, binary sensor, or 128-byte comparison
 processing remains. A passive packet-length counter for 128-byte CSI may still
 appear in INFO logs; it is a diagnostic counter, not a detector.
 
+## Startup calibration (MVS1 and MVS3)
+
+Each detector independently requires at least 600 valid temporal differences
+and at least 60 seconds from its first valid difference. At 100 ms this is
+approximately one minute after CSI becomes available; sparse CSI or a gap
+can extend startup. The first frame only seeds the profile. A discontinuity
+restarts incomplete calibration but never restarts an already ready detector.
+
+The reference is the lower median of the most recent 600 jitter values,
+rather than the arithmetic mean, resisting short movement bursts. Continuous
+motion dominating the startup sample can still bias the reference; a quiet
+room at boot is recommended. Neither detector confirms movement during
+startup; the MVS3 carrier learner and the silence study do not consume startup
+data. After readiness the existing detection/learning logic is unchanged.
+Older YAML values below 600 are clamped; larger values still require at least
+60 seconds. Each detector adds approximately 2.4 KiB of RAM.
+
 ## MVS1: proteção contra interrupções CSI
 
 This MVS1-only guard prevents a long CSI pause or a change in parsed

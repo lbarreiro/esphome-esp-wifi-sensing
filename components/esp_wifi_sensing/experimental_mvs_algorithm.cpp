@@ -14,6 +14,7 @@ MvsResult ExperimentalMvsAlgorithm::process(const ParsedCsiPacket &packet, uint3
   if (packet.layout_supported && packet.count >= kBins) {
     if (packet_seen_ && (static_cast<uint32_t>(now_ms - last_packet_ms_) >
         std::max<uint32_t>(2000U, update_interval_ms_ * 3U) || packet.count != last_packet_count_)) {
+      startup_.discontinuity();
       learning_.discontinuity();
       noise_.interrupt();  // Broken CSI continuity invalidates provisional hour.
       have_previous_profile_ = false;
@@ -28,13 +29,13 @@ MvsResult ExperimentalMvsAlgorithm::process(const ParsedCsiPacket &packet, uint3
   }
   float frame[kBins]{};
   if (!this->make_frame_(packet, frame)) {
-    return MvsResult{this->quiet_samples_ >= this->quiet_boot_samples_, this->motion_state_, this->last_score_, false,
+    return MvsResult{this->startup_.ready(), this->motion_state_, this->last_score_, false,
                      this->total_observations_};
   }
 
   float observation[kBins]{};
   if (!this->make_observation_(frame, now_ms, observation)) {
-    return MvsResult{this->quiet_samples_ >= this->quiet_boot_samples_, this->motion_state_, this->last_score_, false,
+    return MvsResult{this->startup_.ready(), this->motion_state_, this->last_score_, false,
                      this->total_observations_};
   }
   this->total_observations_++;
@@ -42,9 +43,8 @@ MvsResult ExperimentalMvsAlgorithm::process(const ParsedCsiPacket &packet, uint3
   const bool had_profile = have_previous_profile_;
   const float jitter = this->temporal_jitter_(observation);
   noise_observation_valid_ = had_profile;
-  // Preserve initial reference boot semantics; after a discontinuity/revision
-  // the seed observation must not recalibrate or produce a decision.
-  if (!had_profile && total_observations_ > 1) {
+  // A seed observation is never a measured temporal difference.
+  if (!had_profile) {
     return MvsResult{false, false, 0.0f, true, this->total_observations_};
   }
 
@@ -56,15 +56,14 @@ MvsResult ExperimentalMvsAlgorithm::process(const ParsedCsiPacket &packet, uint3
   const float &quiet_reference = using_priority_metric_ ? quiet_jitter_ : normal_quiet_jitter_;
   this->last_score_ = 2.0f * jitter / std::max(quiet_reference, QUIET_FLOOR);
 
-  if (this->quiet_samples_ < this->quiet_boot_samples_) {
-    this->quiet_jitter_ += (jitter - this->quiet_jitter_) / static_cast<float>(this->quiet_samples_ + 1);
-    this->quiet_jitter_ = std::max(this->quiet_jitter_, QUIET_FLOOR);
-    this->normal_quiet_jitter_ = this->quiet_jitter_;
-    this->quiet_samples_++;
-    learning_.observe(raw_energy_, now_ms, false, false);
-    this->clear_filter_();
-    return MvsResult{this->quiet_samples_ >= this->quiet_boot_samples_, false, this->last_score_, true,
-                     this->total_observations_};
+  if (!startup_.ready()) {
+    if (startup_.observe(jitter, now_ms, quiet_jitter_)) {
+      normal_quiet_jitter_ = quiet_jitter_;
+      last_score_ = 0.0f;
+    }
+    clear_filter_();
+    // Never classify motion or train carrier weights during startup.
+    return MvsResult{startup_.ready(), false, last_score_, true, total_observations_};
   }
 
   // The ESPHome loop can expire the published ON state even when CSI is absent.
@@ -125,7 +124,6 @@ MvsResult ExperimentalMvsAlgorithm::process(const ParsedCsiPacket &packet, uint3
     // MVS3's own profiles/filters; preserve the current 120-second ON hold.
     normal_quiet_jitter_ = learning_.quiet_jitter();
     quiet_jitter_ = priority_.quiet_jitter(learning_);
-    quiet_samples_ = quiet_boot_samples_;
     have_previous_profile_ = false;
     clear_filter_();
     last_score_ = 0;

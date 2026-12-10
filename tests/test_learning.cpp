@@ -509,13 +509,45 @@ int main() {
   CsiLearning wrap; uint32_t clock=UINT32_MAX-20000;
   quiet(wrap,clock,400); assert(wrap.ready());
 
+  // Startup requires elapsed time AND samples and resists a short burst.
+  MvsStartupCalibration startup, independent, sparse, restarted, wrapped;
+  startup.set_samples(20);
+  float q=0.02f, other_q=0.02f, sparse_q=0.02f, reset_q=0.02f, wrap_q=0.02f;
+  for (uint32_t t=0;t<=600;++t) {
+    bool ready = startup.observe(t<100 ? 1.0f : 0.01f,t*100,q);
+    assert(ready==(t==600));
+    independent.observe(0.03f,t*100,other_q);
+    if(t<300) sparse.observe(0.01f,t*1000,sparse_q);
+    if(t==300) restarted.discontinuity();
+    restarted.observe(0.01f,t*100,reset_q);
+    wrapped.observe(0.01f,UINT32_MAX-30000U+t*100U,wrap_q);
+  }
+  assert(std::fabs(q-0.01f)<1e-6f && std::fabs(other_q-0.03f)<1e-6f);
+  assert(!sparse.ready() && !restarted.ready() && wrapped.ready());
+  for(uint32_t t=601;t<=900;++t) restarted.observe(0.01f,t*100,reset_q);
+  assert(restarted.ready());
+  MvsAlgorithm boot_primary; ExperimentalMvsAlgorithm boot_third;
+  ParsedCsiPacket boot_packet{}; boot_packet.layout_supported=true; boot_packet.count=48;
+  bool detected_primary=false, detected_third=false;
+  for(uint32_t t=0;t<900;++t) {
+    const bool moving=t<100 || (t>=800 && t<850);
+    for(size_t i=0;i<48;++i) boot_packet.subcarriers[i].amplitude=
+      std::expm1(2.0f + (moving ? 0.5f*std::sin(i*0.55f+t*0.37f) : 0.0f));
+    const auto p=boot_primary.process(boot_packet,t*100);
+    const auto e=boot_third.process(boot_packet,t*100);
+    if(t<=600) assert(!p.ready && !e.ready && !p.motion && !e.motion);
+    if(t<800) assert(!p.motion && !e.motion);
+    else { detected_primary |= p.motion; detected_third |= e.motion; }
+  }
+  assert(boot_primary.calibration_ready() && boot_third.calibration_ready());
+  assert(detected_primary && detected_third);
   // Exercise actual C++ MVS-3 with neutral weights against the reference.
   MvsAlgorithm primary; ExperimentalMvsAlgorithm third;
   ParsedCsiPacket packet{}; packet.layout_supported=true; packet.count=48;
-  for(uint32_t t=0;t<2000;++t) {
+  for(uint32_t t=0;t<2600;++t) {
     for(size_t i=0;i<48;++i) packet.subcarriers[i].amplitude =
       std::expm1(2.0f + 0.05f*std::sin(float(i)) +
-        ((t>=400 && t<450) ? 0.5f*std::sin(i*0.55f+t*0.37f) : 0.0f));
+        ((t>=1000 && t<1050) ? 0.5f*std::sin(i*0.55f+t*0.37f) : 0.0f));
     auto p=primary.process(packet,t*100), e=third.process(packet,t*100);
     assert(p.motion==e.motion);
     if(t>30) assert(std::fabs(p.score-e.score)<0.001f);
@@ -534,8 +566,8 @@ int main() {
   MvsAlgorithm reference_alone, reference_beside;
   ExperimentalMvsAlgorithm adaptive, learned_alone;
   bool revised=false, used_unrestricted_70_while_quiet=false;
-  for(uint32_t t=0;t<13200;++t) {
-    const bool moving=(t%1600 >= 400 && t%1600 < 450);
+  for(uint32_t t=0;t<13800;++t) {
+    const bool moving=t>=600 && ((t-600)%1600 >= 400 && (t-600)%1600 < 450);
     for(size_t i=0;i<48;++i) packet.subcarriers[i].amplitude =
       std::expm1(2.0f + 0.05f*std::sin(float(i)) +
         (moving ? 0.5f*std::sin(i*0.55f+t*0.37f) : 0.0f));
