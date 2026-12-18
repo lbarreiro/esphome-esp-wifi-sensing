@@ -306,3 +306,14 @@ a weight revision, and the independence of MVS1 from MVS-3 learning.
 
 Build success is not proof of higher real-world detection accuracy. Compare
 the ON/OFF traces of the two sensors against known movement/empty-room periods.
+
+
+### ESP-IDF compatibility
+
+The ESP Sensing package uses native CSI with gain compensation disabled, so
+MVS1/MVS3 do not require the esp-radar component or its binary gain-control
+library. ESP-IDF 6.1 cannot link the missing 6.1 archive from
+espressif/esp_csi_gain_ctrl 0.1.5 when unconditionally installed. Only an
+explicit gain_compensation: true requests that optional component; it still
+requires a supported IDF version and target. The regular XIAO ESP32-C6
+package is validated using ESPHome 2026.12.1.

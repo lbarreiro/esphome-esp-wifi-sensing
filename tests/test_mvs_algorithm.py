@@ -146,3 +146,12 @@ def test_startup_rejects_short_motion_burst():
         assert not active
     assert model.qn==600 and model.quiet<.02
     assert any(model.step(frame(t,motion=.5),t)[0] for t in range(602,650))
+
+
+def test_native_csi_does_not_link_unused_esp_radar():
+    package = Path("esphome/esp-sensing.yaml").read_text()
+    assert "gain_compensation: false" in package
+    assert "espressif/esp-radar" not in package
+    schema = Path("components/esp_wifi_sensing/__init__.py").read_text()
+    assert 'if config[CONF_GAIN_COMPENSATION]:\n' in schema
+    assert 'esp32.add_idf_component(name="espressif/esp_csi_gain_ctrl", ref="0.1.5")' in schema

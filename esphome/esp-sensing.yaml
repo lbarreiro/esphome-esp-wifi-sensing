@@ -188,8 +188,7 @@ esp32:
   variant: ESP32C6
   framework:
     type: esp-idf
-    components:
-      - espressif/esp-radar==0.3.4
+    # MVS1/MVS3 usam CSI nativo; gain_compensation: false nao requer esp-radar.
     sdkconfig_options:
       CONFIG_LWIP_IPV6: "y"
       CONFIG_ESP_WIFI_CSI_ENABLED: "y"

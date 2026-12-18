@@ -1,6 +1,7 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_ID
+from esphome.components import esp32
 
 CONF_ALGORITHM = "algorithm"
 CONF_GAIN_COMPENSATION = "gain_compensation"
@@ -76,4 +77,6 @@ async def to_code(config):
     cg.add(var.set_quiet_update_limit(config[CONF_QUIET_UPDATE_LIMIT]))
     cg.add(var.set_ping_interval(config[CONF_PING_INTERVAL].total_milliseconds))
     if config[CONF_GAIN_COMPENSATION]:
+        # Link the optional gain-control library only when the feature is used.
+        esp32.add_idf_component(name="espressif/esp_csi_gain_ctrl", ref="0.1.5")
         cg.add_define("USE_ESP_WIFI_SENSING_GAIN_COMPENSATION")
