@@ -7,17 +7,13 @@
 #include "csi_learning.h"
 #include "csi_parser.h"
 namespace esphome { namespace esp_wifi_sensing {
-// Publish once on readiness or membership change, not changes to ranking,
- // movement ratings or silence weights alone.
-inline bool silence_publication_changed(bool old_ready, uint32_t old_count,
+// Publish only on readiness, membership or ranking order changes.
+inline bool study_publication_changed(bool old_ready, uint32_t old_count,
     const uint32_t (&old_bins)[3], bool ready, uint32_t count,
     const uint32_t (&bins)[3]) {
   if (old_ready != ready || old_count != count) return true;
-  for (uint32_t i = 0; i < count; ++i) {
-    bool found = false;
-    for (uint32_t j = 0; j < old_count; ++j) found = found || bins[i] == old_bins[j];
-    if (!found) return true;
-  }
+  for (uint32_t i = 0; i < count; ++i)
+    if (old_bins[i] != bins[i]) return true;
   return false;
 }
 
@@ -35,12 +31,8 @@ class CsiNoiseLearning {
 
   void observe_packet(const ParsedCsiPacket &packet,const uint8_t *mac,uint8_t channel,uint32_t format,
                       uint32_t now,bool pings_enabled,bool room_quiet,uint32_t ping_generation=0) {
-    // Even OFF->ON with no CSI callbacks invalidates the partial block.
-    if (ping_generation_seen_ && ping_generation != last_ping_generation_) interrupt();
-    last_ping_generation_ = ping_generation;
-    ping_generation_seen_ = true;
-    if(!pings_enabled){interrupt();return;}
-    if(!room_quiet){interrupt();return;}
+    check_generation_(ping_generation);
+    if(!pings_enabled || !room_quiet){interrupt();return;}
     float frame[kBins]{};
     if(mac==nullptr||!make_frame_(packet,frame)){have_previous_=false;return;}
     if(!block_started_)begin_block_(now);
@@ -56,47 +48,120 @@ class CsiNoiseLearning {
     if(previous_elapsed>=kBlockMs || previous_elapsed/kWindowMs!=current_window_){
       remember_(frame,mac,channel,format,now);return;
     }
-    if(pair_count_<kMaxPairs){
-      for(size_t i=0;i<kBins;++i){
-        const float base=std::max(std::fabs(previous_frame_[i]),0.05f);
-        const float delta=std::min(std::fabs(frame[i]-previous_frame_[i])/base,6.5535f);
-        samples_[i][pair_count_]=static_cast<uint16_t>(std::lround(delta*10000.0f));
-      }
-      ++pair_count_;
-    }
+    store_pair_(frame);
     ++total_pairs_;
     remember_(frame,mac,channel,format,now);
   }
 
-  void interrupt(){if(block_started_)++interruptions_;pause_();}
-
-  size_t best_qualified_three(const CsiLearning &learning,uint32_t (&bins)[3],
-       uint8_t (&movement)[3],float (&weight)[3],float (&variation)[3]) const {
-    bins[0]=bins[1]=bins[2]=0; movement[0]=movement[1]=movement[2]=0;
-    weight[0]=weight[1]=weight[2]=0; variation[0]=variation[1]=variation[2]=0;
-    if(!ready())return 0;
-    size_t ranked[kBins]{}; size_t count=0;
-    for(size_t i=0;i<kBins;++i){
-      if(learning.hits(i)<CsiLearning::kMinHits||learning.candidate(i)<=1.0001f)continue;
-      const float v=measured_variation_(i); size_t pos=count;
-      while(pos>0){
-        const size_t prev=ranked[pos-1]; const float pv=measured_variation_(prev);
-        if(pv<v||(pv==v&&prev<i))break;
-        ranked[pos]=prev;--pos;
+  // The study reuses the quiet sample buffer while a raw movement episode
+  // is active. Only an independently eligible episode can commit its P90.
+  // Never label the two-minute binary-sensor hold as movement.
+  void observe_study_packet(const ParsedCsiPacket &packet, const uint8_t *mac,
+      uint8_t channel, uint32_t format, uint32_t now, bool pings_enabled,
+      bool room_quiet, bool in_episode, bool raw_motion, uint32_t eligible,
+      uint32_t ping_generation) {
+    check_generation_(ping_generation);
+    if (!pings_enabled) interrupt();
+    if (eligible != last_eligible_) {
+      const size_t slot = (eligible - 1U) % CsiLearning::kEpisodeWindow;
+      movement_valid_[slot] = pings_enabled && motion_started_ &&
+          pair_count_ >= kMinMovementPairs;
+      if (movement_valid_[slot]) {
+        ++accepted_movement_;
+        for (size_t i = 0; i < kBins; ++i)
+          movement_history_[slot][i] = percentile90_(i);
       }
-      ranked[pos]=i;++count;
+      last_eligible_ = eligible;
+      motion_started_ = false;
+      pause_();
     }
-    const size_t shown=std::min<size_t>(count,3);
-    for(size_t p=0;p<shown;++p){
-      const size_t b=ranked[p];bins[p]=static_cast<uint32_t>(b);
-      const float m=std::max(0.0f,std::min(1.0f,learning.candidate(b)-1.0f));
-      movement[p]=static_cast<uint8_t>(std::lround(m*5.0f));
-      weight[p]=count<=1?1.20f:1.20f-0.20f*static_cast<float>(p)/static_cast<float>(count-1);
-      variation[p]=measured_variation_(b);
+    if (in_episode) {
+      if (!episode_seen_) {
+        interrupt();
+        motion_started_ = pings_enabled;
+      }
+      episode_seen_ = true;
+      if (!motion_started_ || !pings_enabled) return;
+      if (!raw_motion) { have_previous_ = false; return; }
+      float frame[kBins]{};
+      if (!mac || !make_frame_(packet, frame)) { have_previous_ = false; return; }
+      const uint32_t dt = static_cast<uint32_t>(now - previous_ms_);
+      const bool same = have_previous_ && std::memcmp(mac, previous_mac_, 6) == 0 &&
+          channel == previous_channel_ && format == previous_format_;
+      if (same && dt < kPairMinMs) return;
+      if (same && dt <= kPairMaxMs) store_pair_(frame);
+      remember_(frame, mac, channel, format, now);
+      return;
     }
-    return shown;
+    if (episode_seen_) {
+      // Any remaining partial samples belong to a rejected/skipped episode.
+      motion_started_ = false;
+      episode_seen_ = false;
+      pause_();
+    }
+    observe_packet(packet, mac, channel, format, now, pings_enabled,
+                   room_quiet, ping_generation);
+  }
+
+  void interrupt() {
+    if (block_started_) ++interruptions_;
+    motion_started_ = false;
+    pause_();
+  }
+
+  static constexpr size_t kMinMovementPairs = 5, kMinMovementEpisodes = 5;
+  // Both quantities are a fraction of the prior log-amplitude; P90 per
+  // episode/window, followed by a median across recent eligible measurements.
+  static constexpr float kSilenceFloor = 0.0001f;  // 1 quantization step.
+  size_t movement_count() const {
+    size_t n = 0;
+    for (bool valid : movement_valid_) n += valid;
+    return n;
+  }
+  uint32_t accepted_movement() const { return accepted_movement_; }
+  bool study_ready() const { return ready() && movement_count() >= kMinMovementEpisodes; }
+  float movement_variation(size_t b) const {
+    float v[CsiLearning::kEpisodeWindow]{};
+    size_t n = 0;
+    for (size_t i = 0; i < CsiLearning::kEpisodeWindow; ++i)
+      if (movement_valid_[i]) v[n++] = movement_history_[i][b] / 10000.0f;
+    if (!n) return 0;
+    std::sort(v, v + n);
+    return n % 2 ? v[n/2] : (v[n/2-1] + v[n/2]) * 0.5f;
+  }
+  float silence_variation(size_t b) const { return measured_variation_(b); }
+  static float quality(float movement, float silence) {
+    return movement / std::max(silence, kSilenceFloor);
+  }
+  static bool qualified(const CsiLearning &learning, size_t i) {
+    return learning.episode_window_count() == CsiLearning::kEpisodeWindow &&
+        learning.hits(i) >= CsiLearning::kMinHits && learning.candidate(i) > 1.0001f;
   }
  private:
+  // 8 x 48 uint16_t (768 bytes), reusing the 48 x 128 quiet pair buffer.
+  uint16_t movement_history_[CsiLearning::kEpisodeWindow][kBins]{};
+  bool movement_valid_[CsiLearning::kEpisodeWindow]{};
+  bool episode_seen_{false}, motion_started_{false};
+  uint32_t last_eligible_{0}, accepted_movement_{0};
+  void check_generation_(uint32_t generation) {
+    if (ping_generation_seen_ && generation != last_ping_generation_) interrupt();
+    last_ping_generation_ = generation;
+    ping_generation_seen_ = true;
+  }
+  void store_pair_(const float (&frame)[kBins]) {
+    if (pair_count_ >= kMaxPairs) return;
+    for (size_t i = 0; i < kBins; ++i) {
+      const float base = std::max(std::fabs(previous_frame_[i]), 0.05f);
+      const float delta = std::min(std::fabs(frame[i] - previous_frame_[i]) / base, 6.5535f);
+      samples_[i][pair_count_] = static_cast<uint16_t>(std::lround(delta * 10000.0f));
+    }
+    ++pair_count_;
+  }
+  uint16_t percentile90_(size_t bin) {
+    const size_t q = static_cast<size_t>(std::ceil(0.90 * pair_count_)) - 1U;
+    std::sort(samples_[bin], samples_[bin] + pair_count_);
+    return samples_[bin][q];
+  }
   float previous_frame_[kBins]{}, block_history_[kRequiredBlocks][kBins]{};
   uint8_t previous_mac_[6]{},previous_channel_{0};
   uint32_t previous_format_{0},previous_ms_{0},pair_count_{0};
@@ -133,8 +198,7 @@ class CsiNoiseLearning {
   }
   void finish_window_(uint32_t w){
     if(w>=kWindows||pair_count_<kMinPairs)return;
-    const size_t q=static_cast<size_t>(std::ceil(0.90*pair_count_))-1U;
-    for(size_t b=0;b<kBins;++b){std::sort(samples_[b],samples_[b]+pair_count_);window_variation_[w][b]=static_cast<float>(samples_[b][q])/10000.0f;}
+    for(size_t b=0;b<kBins;++b) window_variation_[w][b] = percentile90_(b) / 10000.0f;
     window_valid_[w]=true;++current_valid_windows_;
   }
   void finish_block_(){

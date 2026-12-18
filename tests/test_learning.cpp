@@ -6,6 +6,7 @@
 #include "csi_timestamp.h"
 #include "experimental_mvs_algorithm.h"
 #include "csi_noise_learning.h"
+#include "csi_study_report.h"
 
 using namespace esphome::esp_wifi_sensing;
 
@@ -217,15 +218,97 @@ int main() {
   distributed.observe_packet(quiet_packet,quiet_mac,1,1,360100,true,true,3);
   assert(distributed.accepted_blocks()==3 && distributed.interruptions()==1);
   // HA: initial/PENDING -> validated (even no qualified bins), set changes
-  // publish; mere reordering of the same bins does not.
+  // publish; ranking order changes also publish.
   const uint32_t empty_bins[3]{};
   const uint32_t ab[3]{1,2,0}, ba[3]{2,1,0}, ac[3]{1,3,0};
-  assert(silence_publication_changed(false,UINT32_MAX,empty_bins,false,0,empty_bins));
-  assert(silence_publication_changed(false,0,empty_bins,true,0,empty_bins));
-  assert(!silence_publication_changed(true,0,empty_bins,true,0,empty_bins));
-  assert(silence_publication_changed(true,0,empty_bins,true,2,ab));
-  assert(!silence_publication_changed(true,2,ab,true,2,ba));
-  assert(silence_publication_changed(true,2,ab,true,2,ac));
+  assert(study_publication_changed(false,UINT32_MAX,empty_bins,false,0,empty_bins));
+  assert(study_publication_changed(false,0,empty_bins,true,0,empty_bins));
+  assert(!study_publication_changed(true,0,empty_bins,true,0,empty_bins));
+  assert(study_publication_changed(true,0,empty_bins,true,2,ab));
+  assert(study_publication_changed(true,2,ab,true,2,ba));
+  assert(study_publication_changed(true,2,ab,true,2,ac));
+  // The new study measures actual relative log-amplitude changes, not
+  // motion candidate votes or the retired 100-120 silence ranking.
+  CsiNoiseLearning contrast;
+  uint32_t study_now = 0;
+  auto study_frame = [&](float log_amplitude, uint32_t eligible, bool in_episode,
+                         bool raw_motion, bool pings, uint32_t generation,
+                         bool room_quiet = false) {
+    for (size_t i = 0; i < quiet_packet.count; ++i)
+      quiet_packet.subcarriers[i].amplitude = std::expm1(log_amplitude);
+    contrast.observe_study_packet(quiet_packet, quiet_mac, 1, 1, study_now,
+        pings, room_quiet, in_episode, raw_motion, eligible, generation);
+    study_now += 100;
+  };
+  // Three valid 2-minute quiet blocks with 2% P90.
+  for (uint32_t i = 0; i <= 3600; ++i)
+    study_frame(i % 2 ? 1.02f : 1.0f, 0, false, false, true, 1, true);
+  assert(contrast.ready() && contrast.accepted_blocks() == 3);
+  assert(std::fabs(contrast.silence_variation(0) - 0.02f) < 0.00011f);
+  assert(!contrast.study_ready());
+  // Raw episode samples alternate between equal 12% upward and slightly
+  // smaller downward changes. Quiet tail is excluded from pair collection.
+  for (uint32_t ep = 0; ep < 8; ++ep) {
+    for (size_t i = 0; i < 10; ++i)
+      study_frame(i % 2 ? 1.12f : 1.0f, ep, true, true, true, 1);
+    for (size_t i = 0; i < 20; ++i)
+      study_frame(1.0f, ep, true, false, true, 1);
+    study_frame(1.0f, ep+1, false, false, true, 1);
+  }
+  assert(contrast.study_ready() && contrast.movement_count() == 8);
+  assert(contrast.accepted_movement() == 8);
+  assert(std::fabs(contrast.movement_variation(0) - 0.12f) < 0.00011f);
+  assert(std::fabs(contrast.quality(contrast.movement_variation(0),
+                                    contrast.silence_variation(0)) - 6.0f) < 0.01f);
+  assert(std::isfinite(contrast.quality(0.1f, 0.0f)));
+  // A rejected episode cannot teach; a ping interruption during an accepted
+  // episode invalidates the slot even if many good pairs followed.
+  for (size_t i = 0; i < 10; ++i)
+    study_frame(i % 2 ? 2.0f : 1.0f, 8, true, true, true, 1);
+  study_frame(1.0f, 8, false, false, true, 1);
+  assert(contrast.accepted_movement() == 8);
+  for (size_t i = 0; i < 10; ++i)
+    study_frame(i % 2 ? 2.0f : 1.0f, 8, true, true, true, 1);
+  for (size_t i = 0; i < 10; ++i)
+    study_frame(i % 2 ? 2.0f : 1.0f, 8, true, true, true, 3);
+  study_frame(1.0f, 9, false, false, true, 3);
+  assert(contrast.accepted_movement() == 8 && contrast.movement_count() == 7);
+  // Very short episodes cannot establish a P90.
+  for (size_t i = 0; i < 3; ++i)
+    study_frame(i % 2 ? 2.0f : 1.0f, 9, true, true, true, 3);
+  study_frame(1.0f, 10, false, false, true, 3);
+  assert(contrast.accepted_movement() == 8 && contrast.movement_count() == 6);
+
+  CsiStudyData report{};
+  assert(report.classification() == "PENDENTE");
+  report.ready = true;
+  report.count = 4;
+  report.actual_count = 3;
+  report.actual[0] = 15; report.actual[1] = 14; report.actual[2] = 31;
+  report.rows[0] = {15, 0.12f, 0.02f};
+  report.rows[1] = {14, 0.10f, 0.005f};
+  report.rows[2] = {31, 0.09f, 0.003f};
+  report.rows[3] = {38, 0.07f, 0.005f};
+  assert(report.classification() == "31: 9|0.3|30 # 14: 10|0.5|20 # 38: 7|0.5|14");
+  assert(report.report().find("COINCIDENCIA TOP: 2/3 (66.7%)") != std::string::npos);
+  assert(report.report().find("TOP ATUAL:        15, 14, 31") != std::string::npos);
+  assert(report.report().find("TOP EXPERIMENTAL: 31, 14, 38") != std::string::npos);
+  CsiStudySnapshot snapshot;
+  CsiStudyData read{};
+  uint32_t version = 0;
+  assert(!snapshot.read(read, version));
+  snapshot.capture(varied, contrast, 123, 1, 123, 3, report.actual);
+  assert(snapshot.read(read, version) && read.ready && read.eligible == 8);
+  assert(read.count == varied.recurrent_bins());
+  for (uint32_t i = 0; i < read.count; ++i) assert(varied.hits(read.rows[i].bin) >= 5);
+  assert(!snapshot.read(read, version));
+  assert(read.actual_count == 3 && read.actual[0] == 15 && read.review == 1);
+  // Even all 48 qualified rows fit the normal ntfy text limit.
+  report.count = 48;
+  for (uint32_t i = 0; i < 48; ++i) report.rows[i] = {i, 6.5535f, 0.0f};
+  assert(report.report().size() < 3500);
+
+  for (size_t i = 0; i < quiet_packet.count; ++i) quiet_packet.subcarriers[i].amplitude = 1.0f;
   Mvs3Priority movement_ranked;
   assert(movement_ranked.refresh(varied));
   size_t expected_movement[3]{};

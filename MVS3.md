@@ -153,95 +153,53 @@ The 70/30 percentages apply to the **two groups' decision energy**, not
 to the individual learning coefficients. There are still 48 learned weights
 and all 48 bins contribute to the global decision.
 
-## Large topic headers, every 60 seconds
+## Experimental movement/silence report (diagnostic only)
 
-The existing **60-second interval** is preserved. Each line starts directly
-with a clear uppercase topic (`ESTADO:`, `TOP 2:`, `MIN/MAX:`,
-`APRENDIZAGEM:` or `DIAGNOSTICO:`), without repeated `MVS3` prefixes or
-`===` decorations. ESPHome provides the source tag separately; the firmware
-does **not** control the font size in the ESPHome log viewer.
+MVS1, MVS3, movement learning, hysteresis, 5/8 qualification (and existing
+4/8 retention when needed), TOP selection, threshold, hold and ping policy
+remain unchanged. The diagnostic never feeds either detector.
 
-1. `ESTADO:`: currently published movement ON/OFF; whether a
-   **qualified TOP group is available**;
-   how many seconds since the last actual confirmation; that confirmation's
-   route (`GLOBAL48`, `GLOBAL70`, or `SEM`);
-   and `70_USADO=A/B (P%)`, the **A observations in the last minute**
-   that actually applied 70/30 out of B scored observations. When no
-   movement has ever been confirmed, the last confirmation says `SEM`.
-2. `TOP 2:`: selected bin numbers, each bin's hits out of 8,
-   candidate (`cand`) and committed learned weight (`peso`).
-   Also the number of 5/8-qualified bins and eligible episode window.
-   When no pair is qualified it says `INATIVO (48 PORTADORAS)`.
-3. `MIN/MAX:`: best and worst current candidate bins,
-   recurrence, candidate, weight, and promotion/quality counts.
-   Because hysteresis stabilizes the selected pair, the best candidate
-   can differ from a selected Top 2 bin.
-4. `APRENDIZAGEM:`: committed weight revision `rev`,
-   accepted/eligible/skipped/rejected episodes, accepted quiet blocks,
-   and latest prequiet/transition/10x/256x counts.
-5. `DIAGNOSTICO:`: current global decision score, retained motion state,
-   raw quiet classification, observed energy and limit, sample counts,
-   dropped blocks, hold resets and CSI discontinuities.
-
-The event log for a transition to ON or OFF is also labeled `ESTADO` and
-includes the last detection route and the existing 120-second hold. A global
-confirmation is labeled `GLOBAL70` if 70/30 was applied to the confirming
-observation, or `GLOBAL48` when the 48-bin fallback was used. This is the
-**last** confirmed route, not a guarantee that the current observation is
-still above the movement threshold.
-
-Individual Top 2 hits are from the last eight eligible episodes;
-`cand` can differ from `peso` because the latter changes only at `rev`.
-The number of qualified bins counts bins meeting the 5/8 rule, not
-eligible episodes. The independent CSI packet-length diagnostic is unchanged.
-
-With the unrestricted global 70/30 weighting, `70_USADO` now reports
-how many scored observations happened while a qualified 2-3-bin group existed.
-It will typically approach 100% during uninterrupted 2-3-bin qualification,
-**not** indicate motion accuracy. Every MVS3 movement confirmation now uses
-the same filtered global score: 70/30 with a qualified TOP group, or all 48
-bins while that group is inactive.
-
-## Silence classification as a diagnostic
-
-Silence is a separate observation-only study. It never changes learned movement
-weights, TOP membership, or the GLOBAL48/GLOBAL70 detection decision. New TOP
-members require 5/8; previously selected members may be retained at 4/8 as
-implemented in mvs3_priority.h. The silence ranking itself requires 5/8.
-
-- Only original 256-byte CSI, with pings ON and both detectors OFF (including
-  their 120-second holds), is considered.
-- Pairs must have the same transmitter MAC, primary channel, parsed layout
-  (count and first-word-invalid flag), and on ESP32-C6 the same reception PHY
-  format, secondary channel and CSI estimate length. Truncated layouts are
-  rejected. The elapsed time must be 50–150 ms; no pair spans a window or block.
-- Each block lasts 120 seconds and contains twelve 10-second windows. At least
-  25 valid pairs are required per window; at least eight valid windows per block.
-- For each bin, a window uses the 90th percentile of relative log-amplitude
-  variation; a block uses the median of its valid windows. The median of the
-  latest three accepted blocks yields the diagnostic variation.
-- Three accepted blocks are needed to validate. They need not be consecutive.
-  Movement or disabling pings discards the in-progress block, not accepted
-  blocks. A ping transition generation prevents OFF/ON with no CSI callbacks
-  from joining two sessions. No state is written to flash.
-- Only movement-qualified bins (at least 5/8, candidate > 1.0001) are ranked by
-  measured variation, lowest first. Ties use lower index. The displayed three
-  are the quietest of these candidates. Their diagnostic weights span 1.20 to
-  1.00 across all eligible candidates (one candidate receives 1.20). They are
-  not used by the detector.
-- Logs show SILENCIO PENDENTE (blocks, windows, pairs, interruptions) until
-  validation, then SILENCIO 5/8 with per-bin rating, weight and variation.
-
-The study measures comparable observed packets, not proof of an empty room or
-a complete RF-format guarantee. Real ESP32-C6 tests remain necessary.
+- Original 256-byte CSI, pings ON, same transmitter MAC/channel/layout/PHY
+  metadata within each valid pair, 50–150 ms apart. Truncated layouts are
+  rejected. No pairs span a pause or the boundary between quiet and movement.
+- Both states use the same relative log-amplitude delta per bin, quantized
+  in steps of 0.0001, and its 90th percentile. The displayed value is this
+  fraction multiplied by 100 (percent of the prior log-amplitude).
+- Quiet: both detectors OFF including their holds, and no active raw episode.
+  Retain the existing twelve 10-second windows, at least 25 pairs/window
+  and eight valid windows per 120-second block. Median of the valid window
+  P90s, then median of the last three accepted blocks.
+- Movement: collect P90 during the raw-motion phase of the existing
+  independently eligible MVS3 episodes, not the 120-second ON hold.
+  Require at least five valid pairs, at most 128 per episode. Store the P90
+  for the last eight eligible episodes (invalid episodes occupy their slots);
+  use the median of at least five measured episodes. An OFF/ON generation
+  change or CSI discontinuity invalidates the in-progress movement sample.
+- The quiet and movement phases reuse the same 48 x 128 uint16 sample
+  buffer. Only the 8 x 48 uint16 movement history and a bounded atomic
+  report snapshot are added. No flash writes.
+- All strictly 5/8-qualified bins appear in the report. Quality is movement
+  divided by max(silence, 0.0001); the denominator floor is one quantization
+  step. Rank by descending quality, then absolute motion, then bin index.
+  The experimental top can show one candidate but two are required for an
+  operational TOP; the study never activates the operational group.
+  The old relative silence scale 1.00–1.20 is removed.
+- Logs show the report on each normal TOP review (new eligible episode once
+  the eight-episode window is full, or guarded weight revision). Previous
+  periodic MVS3 diagnostics are removed; essential warnings/errors remain.
+- The ESP Sensing package sends the latest coherent study report with its
+  snapshot/review date to the CSI ntfy topic at 00:00, 06:00, 12:00 and
+  18:00 Europe/Lisbon. The separate daily CSV at noon is unchanged.
+- Insufficient evidence is PENDENTE, never fabricated zeros. A shared
+  measurement metric makes the estimates comparable, but different window
+  lengths and self-labelled episodes are limitations. This is not a
+  demonstrated improvement in detection; real C6 validation is required.
 
 ## Native ESPHome entities for Home Assistant
 
 These optional entities use the same local CSI processing, without MQTT or
 additional CSI polling. They are published via the ordinary Home Assistant
-ESPHome integration. The legacy
-minute log still says `TOP 2` and prints the first two selected carriers.
-The third selected carrier is available in the new `portadoras_top` entity.
+ESPHome integration. The operational TOP is available in `portadoras_top`; the experimental TOP is diagnostic only.
 
 - `top3` (binary sensor): ON when **2 or 3** qualified carriers activate the
   global 70/30 group, OFF below 2. The name TOP3 means the new rule, not
@@ -253,16 +211,14 @@ The third selected carrier is available in the new `portadoras_top` entity.
   `GLOBAL48`, `GLOBAL70` or `SEM`.
 - `portadoras_top` (text): exact selected carrier indexes, e.g. `6,17` or
   `6,17,23`; empty when the priority group is inactive.
-- `top_classificacao` (text): up to three movement-qualified carriers ranked by
-  measured silence, formatted as `bin:movement_rating/silence_weight`, separated
-  by `##` (e.g. `12:3/1.20##17:4/1.10`). Movement rating is candidate minus one,
-  clipped to 0..1, multiplied by five and rounded. Initially `PENDENTE`; after
-  validation with no qualified carriers, `SEM 5/8`. The entity publishes on
-  initial state, first validation or changes to its own carrier membership,
-  not weight/rating changes or reordering alone. It does not depend on the
-  movement TOP composition changing. Logs retain current diagnostic values.
+- `top_classificacao` (text): up to three strictly 5/8-qualified carriers ranked
+  by experimental quality, formatted as `bin: movement|silence|quality`
+  separated by ` # ` (e.g. `31: 9|0.3|30 # 14: 10|0.5|20`).
+  Initially `PENDENTE`; after validation with no qualified carriers,
+  `SEM 5/8`. Publish on readiness or changes to membership/order, not
+  solely on numeric changes. This is independent of the operational TOP.
 - `portadora_mais_fraca` (numeric): the weakest current **candidate** index
-  among all 48, identical to `MIN/MAX: PIOR=#...` in the existing log.
+  among all 48.
   Unknown until first CSI observation after boot.
 
 For an existing `esp_wifi_sensing: {id: wifi_sensing}`, **add** `top3`

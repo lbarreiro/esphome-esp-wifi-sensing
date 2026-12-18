@@ -86,7 +86,7 @@ def test_cpp_uses_temporal_jitter_and_filter_not_absolute_baseline():
     assert "temporal_jitter_" in src and "update_filter_" in src
     assert "baseline_" not in src and "score_window_" not in src
 
-def test_native_ha_diagnostics_show_study_only_silence_scores():
+def test_native_ha_diagnostics_show_study_only_contrast_scores():
     component = Path("components/esp_wifi_sensing")
     binary = (component / "binary_sensor.py").read_text()
     sensor = (component / "sensor.py").read_text()
@@ -99,12 +99,17 @@ def test_native_ha_diagnostics_show_study_only_silence_scores():
     assert "top_classificacao" in text_sensor
     assert "set_top_classificacao_text_sensor" in (component / "wifi_sensing.h").read_text()
     cpp = (component / "wifi_sensing.cpp").read_text()
-    assert "silence_top_weights_" in cpp and "silence_top_movement_" in cpp
-    assert '"%u:%u/%.2f"' in cpp
-    assert '"##"' in cpp and "PENDENTE" in cpp
-    assert "silence_top_count_" in cpp
-    assert "SILENCIO 5/8 (observacao)" in cpp and "var=%.4f" in cpp
-    assert "silence_eligible_position_" not in cpp
+    report = (component / "csi_study_report.h").read_text()
+    assert "study_snapshot_.capture" in cpp and "publish_study_" in cpp
+    assert "top_classificacao_text_sensor_->publish_state(study_data_.classification())" in cpp
+    assert '" # "' in report and '"|"' in report and '"PENDENTE"' in report
+    assert "COINCIDENCIA TOP:" in report and "TOP EXPERIMENTAL:" in report
+    assert "silence_top_weights_" not in cpp
+    assert "SILENCIO 5/8 (observacao)" not in cpp
+    assert "learn_last_log_ms_" not in cpp
+    package = Path("esphome/esp-sensing.yaml").read_text()
+    assert "hours: [0, 6, 12, 18]" in package and "study_report()" in package
+    assert "hours: 12" in package and "mvs_csv_snapshot" in package
     priority = (component / "mvs3_priority.h").read_text()
     assert "return refresh_legacy_(learning, weights_changed);" in priority
     assert "return learning.candidate(i);" in priority
@@ -113,9 +118,9 @@ def test_native_ha_diagnostics_show_study_only_silence_scores():
     assert "kPairMinMs=50" in noise and "kPairMaxMs=150" in noise
     assert "kWindowMs=10000" in noise and "kBlockMs=120000" in noise
     assert "kMinPairs=25" in noise and "kMinWindows=8" in noise
-    assert "kRequiredBlocks=3" in noise and "best_qualified_three" in noise
-    assert "1.20f" in noise and "0.20f" in noise
-    assert "observe_packet" in cpp and "noise_" not in priority
+    assert "kRequiredBlocks=3" in noise and "movement_variation" in noise
+    assert "1.20f" not in noise and "0.20f" not in noise
+    assert "observe_study_packet" in cpp and "noise_" not in priority
 
 def test_fixed_renewal_two_peaks():
     model=RadarModel()

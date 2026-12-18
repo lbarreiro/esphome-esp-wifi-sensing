@@ -48,6 +48,7 @@ class CsiLearning {
   float last_total() const { return last_total_; }
   float quiet_limit() const { return last_quiet_limit_; }
   bool last_raw_quiet() const { return last_raw_quiet_; }
+  bool last_raw_motion() const { return last_raw_motion_; }
   uint32_t episodes() const { return episodes_; }
   uint32_t rejected() const { return rejected_; }
   uint32_t revisions() const { return revisions_; }
@@ -76,6 +77,7 @@ class CsiLearning {
   }
   void discontinuity() {
     ++discontinuities_;
+    last_raw_motion_ = false;
     if (episode_) ++rejected_;
     episode_ = false;
     episode_pre_valid_ = false;
@@ -100,6 +102,7 @@ class CsiLearning {
     // Independent raw gate: weighted score / held ON alone cannot label motion.
     const bool raw_motion = ready() && responsive >= 6 &&
         total > std::max(floor * 9.0f, 0.0192f);
+    last_raw_motion_ = raw_motion;
     // Robust rolling upper quartile: the old minimum envelope rejected nearly
     // every real-world quiet block despite no confirmed motion or CSI gaps.
     // Only update the bootstrap distribution while not held/confirmed.
@@ -345,7 +348,7 @@ class CsiLearning {
   uint32_t quiet_blocks_{0}, episodes_{0}, rejected_{0}, revisions_{0}, discarded_blocks_{0};
   uint32_t hold_resets_{0}, discontinuities_{0};
   float last_total_{0}, last_quiet_limit_{0};
-  bool last_raw_quiet_{false};
+  bool last_raw_quiet_{false}, last_raw_motion_{false};
   static constexpr size_t kQuietHistory = 64;
   float quiet_history_[kQuietHistory]{};
   size_t quiet_history_next_{0}, quiet_history_count_{0};

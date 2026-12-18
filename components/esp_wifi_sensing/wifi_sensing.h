@@ -22,6 +22,7 @@
 #include "adaptive_baseline.h"
 #include "mvs_algorithm.h"
 #include "experimental_mvs_algorithm.h"
+#include "csi_study_report.h"
 
 namespace esphome {
 namespace esp_wifi_sensing {
@@ -74,6 +75,11 @@ class ESPWiFiSensing : public Component {
   void set_via_text_sensor(text_sensor::TextSensor *sensor) { via_text_sensor_ = sensor; }
   void set_portadoras_top_text_sensor(text_sensor::TextSensor *sensor) { portadoras_top_text_sensor_ = sensor; }
   void set_top_classificacao_text_sensor(text_sensor::TextSensor *sensor) { top_classificacao_text_sensor_ = sensor; }
+  std::string study_report() const { return study_data_.report(); }
+  bool study_has_snapshot() const { return study_last_version_ != 0; }
+  uint32_t study_snapshot_age_seconds() const;
+  bool study_has_review() const { return study_data_.review != 0; }
+  uint32_t study_review_age_seconds() const;
 
  protected:
   static void csi_callback_(
@@ -88,6 +94,7 @@ class ESPWiFiSensing : public Component {
   void add_variation_sample_(uint32_t variation, uint32_t now);
   void prune_variation_samples_(uint32_t now);
   void publish_mvs3_ha_diagnostics_(uint32_t now);
+  void publish_study_();
 
   // CSI
   volatile uint32_t csi_packet_count_{0};
@@ -172,11 +179,9 @@ class ESPWiFiSensing : public Component {
   text_sensor::TextSensor *via_text_sensor_{nullptr};
   text_sensor::TextSensor *portadoras_top_text_sensor_{nullptr};
   text_sensor::TextSensor *top_classificacao_text_sensor_{nullptr};
-  std::string mvs3_ha_last_top_classificacao_{};
   bool mvs3_ha_last_silence_ready_{false};
   uint32_t mvs3_ha_last_silence_count_{UINT32_MAX};
   uint32_t mvs3_ha_last_silence_bins_[3]{UINT32_MAX, UINT32_MAX, UINT32_MAX};
-  uint8_t mvs3_ha_silence_positions_[3]{};
   bool mvs3_ha_initialized_{false};
   uint32_t mvs3_ha_last_periodic_ms_{0};
   uint32_t mvs3_ha_last_confirmation_ms_{0};
@@ -194,53 +199,18 @@ class ESPWiFiSensing : public Component {
   std::atomic<bool> mvs_3_confirmation_seen_{false};
   // Diagnostic-only: 0=none, 1=global48 fallback, 2=global70/30.
   std::atomic<uint32_t> mvs_3_last_confirmation_route_{0};
-  std::atomic<uint32_t> mvs_3_scored_observations_{0};
-  std::atomic<uint32_t> mvs_3_priority_metric_observations_{0};
-  uint32_t mvs_3_prev_scored_log_{0};
-  uint32_t mvs_3_prev_priority_log_{0};
   bool mvs_3_published_state_{false};
   bool mvs_3_initial_state_published_{false};
-  // Scalar atomic snapshots: loop never reads callback-owned learner memory.
-  std::atomic<uint32_t> learn_quiet_{0}, learn_episodes_{0}, learn_rejected_{0}, learn_revisions_{0};
-  std::atomic<uint32_t> learn_best_{0}, learn_low_{0};
-  std::atomic<uint32_t> learn_best_hits_{0}, learn_low_hits_{0};
-  std::atomic<float> learn_best_candidate_{1}, learn_best_weight_{1};
-  std::atomic<float> learn_low_candidate_{1}, learn_low_weight_{1};
-  std::atomic<uint32_t> learn_discarded_{0}, learn_hold_resets_{0}, learn_gaps_{0};
-  std::atomic<uint32_t> learn_good_{0}, learn_count_{0}, learn_observations_{0};
-  std::atomic<float> learn_energy_{0}, learn_limit_{0}, learn_score_{0};
-  // Compact learner diagnostics, snapshotted by CSI callback (never read
-  // learner-owned arrays directly from the ESPHome loop).
-  std::atomic<uint32_t> learn_window_{0}, learn_recurrent_{0}, learn_promoted_{0};
-  std::atomic<uint32_t> learn_strong_{0}, learn_weak_{0};
-  std::atomic<uint32_t> learn_last_over10x_{0}, learn_last_over256x_{0};
-  std::atomic<uint32_t> learn_eligible_episodes_{0}, learn_skipped_episodes_{0};
-  std::atomic<uint32_t> learn_prequiet_bins_{0}, learn_transition_bins_{0};
-  std::atomic<float> learn_mean_candidate_{1.0f};
-  // MVS3 2-3-bin 70/30 decision, published only via scalar atomics.
-  std::atomic<bool> priority_active_{false};
-  std::atomic<uint32_t> priority_count_{0};
-  std::atomic<uint32_t> priority_third_bin_{0};
-  // Movement candidate and validated silence quality of the selected bins;
-  // updated inside CSI callback, read safely in ESPHome main loop.
-  std::atomic<float> priority_top_movement_[3]{};
-  std::atomic<float> priority_top_silence_[3]{};
+  std::atomic<uint32_t> learn_low_{0}, learn_observations_{0};
+  std::atomic<uint32_t> priority_count_{0}, priority_third_bin_{0};
   std::atomic<uint32_t> priority_bins_[2]{};
-  std::atomic<uint32_t> priority_hits_[2]{};
-  std::atomic<float> priority_candidates_[2]{}, priority_weights_[2]{};
-  std::atomic<bool> learn_raw_quiet_{false}, learn_held_{false};
-  // Diagnostic-only silence snapshot, copied from CSI context for loop/HA logs.
-  std::atomic<uint32_t> silence_snapshot_version_{0};
-  std::atomic<bool> silence_validated_{false};
-  std::atomic<uint32_t> silence_pending_blocks_{0}, silence_accepted_blocks_{0};
-  std::atomic<uint32_t> silence_valid_windows_{0}, silence_interruptions_{0}, silence_pairs_{0};
-  std::atomic<uint32_t> silence_top_count_{0};
-  std::atomic<uint32_t> silence_top_bins_[3]{};
-  std::atomic<uint8_t> silence_top_movement_[3]{};
-  std::atomic<float> silence_top_weights_[3]{}, silence_top_variation_[3]{};
-  uint32_t silence_last_snapshot_blocks_{0};
-  uint32_t silence_eligible_snapshot_episodes_{0};
-  uint32_t learn_last_log_ms_{0};
+  // Experimental data never feed the operational TOP or detector.
+  CsiStudySnapshot study_snapshot_{};
+  uint32_t study_source_eligible_{0}, study_source_blocks_{0}, study_source_revisions_{0};
+  uint32_t study_source_review_{0}, study_source_review_seconds_{0};
+  bool study_source_seen_{false};
+  CsiStudyData study_data_{};
+  uint32_t study_last_version_{0}, study_last_logged_review_{0};
   EspIdfCsiDriver driver_{};
   CsiPipeline pipeline_{};
   AbsoluteSumAlgorithm absolute_sum_algorithm_{};

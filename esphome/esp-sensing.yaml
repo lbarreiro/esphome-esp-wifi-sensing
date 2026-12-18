@@ -132,6 +132,55 @@ time:
                     level: WARN
                     format: "Envio CSV às 12:00 não iniciado: hora inválida ou envio anterior em curso"
 
+      # Relatório experimental independente do CSV diário.
+      - seconds: 0
+        minutes: 0
+        hours: [0, 6, 12, 18]
+        then:
+          - if:
+              condition:
+                lambda: return id(mvs_daily_log_clock).now().is_valid();
+              then:
+                - http_request.send:
+                    method: POST
+                    url: https://ntfy.lbarreiro.net/csi
+                    request_headers:
+                      Title: "${friendly_name} | MVS3"
+                      Content-Type: text/plain; charset=utf-8
+                    body: !lambda |-
+                      auto now = id(mvs_daily_log_clock).now();
+                      auto stamp = [&](uint32_t age) -> std::string {
+                        time_t ts = static_cast<time_t>(now.timestamp) - age;
+                        struct tm local{};
+                        char buf[32]{};
+                        if (localtime_r(&ts, &local) == nullptr ||
+                            strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &local) == 0)
+                          return "N/D";
+                        return buf;
+                      };
+                      std::string body = id(wifi_sensing).study_report();
+                      body += "\n\nDados: ";
+                      body += id(wifi_sensing).study_has_snapshot() ?
+                          stamp(id(wifi_sensing).study_snapshot_age_seconds()) : "PENDENTE";
+                      body += "\nUltima revisao TOP: ";
+                      body += id(wifi_sensing).study_has_review() ?
+                          stamp(id(wifi_sensing).study_review_age_seconds()) : "PENDENTE";
+                      return body;
+                    on_response:
+                      then:
+                        - lambda: |-
+                            if (response->status_code < 200 || response->status_code >= 300)
+                              ESP_LOGW("mvs_log", "Falha no relatorio MVS3: HTTP %d", response->status_code);
+                    on_error:
+                      then:
+                        - logger.log:
+                            level: WARN
+                            format: "Falha de ligacao ao ntfy ao enviar relatorio MVS3"
+              else:
+                - logger.log:
+                    level: WARN
+                    format: "Relatorio MVS3 nao enviado: hora invalida"
+
 http_request:
   verify_ssl: true
 

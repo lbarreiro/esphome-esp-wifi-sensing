@@ -7,6 +7,7 @@
 
 #include "esp_err.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 
 namespace esphome {
 /**
@@ -176,51 +177,10 @@ void ESPWiFiSensing::publish_mvs3_ha_diagnostics_(uint32_t now) {
   const bool route_changed = initial || route != mvs3_ha_last_route_;
   const bool weakest_changed = initial || weakest != mvs3_ha_last_weakest_ ||
       weakest_valid != mvs3_ha_last_weakest_valid_;
-  // This diagnostic has its own membership, independent of movement TOP.
-  // Read a coherent callback snapshot; retry on the next loop if being written.
-  if (top_classificacao_text_sensor_ != nullptr) {
-    const uint32_t version = silence_snapshot_version_.load();
-    if ((version & 1U) == 0U) {
-      const bool ready = silence_validated_.load();
-      const uint32_t shown = ready ? std::min<uint32_t>(silence_top_count_.load(), 3U) : 0U;
-      uint32_t silence_bins[3]{UINT32_MAX, UINT32_MAX, UINT32_MAX};
-      uint8_t movement[3]{};
-      float weights[3]{};
-      for (uint32_t i = 0; i < shown; ++i) {
-        silence_bins[i] = silence_top_bins_[i].load();
-        movement[i] = silence_top_movement_[i].load();
-        weights[i] = silence_top_weights_[i].load();
-      }
-      if (version == silence_snapshot_version_.load() &&
-          silence_publication_changed(mvs3_ha_last_silence_ready_,
-              mvs3_ha_last_silence_count_, mvs3_ha_last_silence_bins_,
-              ready, shown, silence_bins)) {
-        std::string ranking;
-        if (!ready) ranking = "PENDENTE";
-        else if (shown == 0) ranking = "SEM 5/8";
-        else for (uint32_t i = 0; i < shown; ++i) {
-          char item[32]{};
-          std::snprintf(item, sizeof(item), "%u:%u/%.2f",
-                        static_cast<unsigned>(silence_bins[i]),
-                        static_cast<unsigned>(movement[i]), weights[i]);
-          if (!ranking.empty()) ranking += "##";
-          ranking += item;
-        }
-        mvs3_ha_last_top_classificacao_ = ranking;
-        mvs3_ha_last_silence_ready_ = ready;
-        mvs3_ha_last_silence_count_ = shown;
-        for (uint32_t i = 0; i < 3; ++i) mvs3_ha_last_silence_bins_[i] = silence_bins[i];
-        top_classificacao_text_sensor_->publish_state(ranking);
-      }
-    }
-  }
-
   if (!periodic && !selection_changed && !confirmation_changed &&
       !route_changed && !weakest_changed) return;
 
   if (selection_changed) {
-    // Freeze silence ranks for this TOP composition, using the latest
-    // validated rolling-window snapshot. They must not drift every minute.
     if (top3_binary_sensor_ != nullptr)
       top3_binary_sensor_->publish_state(count >= 2);
     if (portadoras_top_text_sensor_ != nullptr) {
@@ -273,6 +233,41 @@ void ESPWiFiSensing::publish_mvs3_ha_diagnostics_(uint32_t now) {
 }
 
 
+uint32_t ESPWiFiSensing::study_snapshot_age_seconds() const {
+  return static_cast<uint32_t>(esp_timer_get_time() / 1000000LL) - study_data_.at_seconds;
+}
+uint32_t ESPWiFiSensing::study_review_age_seconds() const {
+  return static_cast<uint32_t>(esp_timer_get_time() / 1000000LL) - study_data_.review_seconds;
+}
+
+void ESPWiFiSensing::publish_study_() {
+  if (!study_snapshot_.read(study_data_, study_last_version_) &&
+      (top_classificacao_text_sensor_ == nullptr || mvs3_ha_last_silence_count_ != UINT32_MAX)) return;
+  const bool ready = study_data_.ready;
+  uint32_t bins[3]{};
+  const uint32_t count = study_data_.experimental_top(bins);
+  if (top_classificacao_text_sensor_ != nullptr &&
+      study_publication_changed(mvs3_ha_last_silence_ready_,
+          mvs3_ha_last_silence_count_, mvs3_ha_last_silence_bins_, ready, count, bins)) {
+    top_classificacao_text_sensor_->publish_state(study_data_.classification());
+    mvs3_ha_last_silence_ready_ = ready;
+    mvs3_ha_last_silence_count_ = count;
+    for (size_t i = 0; i < 3; ++i) mvs3_ha_last_silence_bins_[i] = bins[i];
+  }
+  if (study_last_logged_review_ != study_data_.review) {
+    study_last_logged_review_ = study_data_.review;
+    // ESPHome log lines are bounded; emit each row separately.
+    const std::string report = study_data_.report();
+    size_t start = 0;
+    while (start < report.size()) {
+      size_t end = report.find('\n', start);
+      if (end == std::string::npos) end = report.size();
+      ESP_LOGI(TAG, "%.*s", static_cast<int>(end - start), report.c_str() + start);
+      start = end + 1;
+    }
+  }
+}
+
 void ESPWiFiSensing::loop() {
   if (!this->csi_started_) {
     if (!this->start_csi_()) {
@@ -313,15 +308,8 @@ void ESPWiFiSensing::loop() {
 
   const uint32_t now = millis();
 
-  if (this->csi_length_last_log_ms_ == 0) this->csi_length_last_log_ms_ = now;
-  if (static_cast<uint32_t>(now - this->csi_length_last_log_ms_) >= 60000U) {
-    this->csi_length_last_log_ms_ = now;
-    ESP_LOGI(TAG, "CSI cumulative packets: 128 bytes=%u | 256 bytes=%u",
-             static_cast<unsigned>(this->csi_128_packet_count_.load(std::memory_order_relaxed)),
-             static_cast<unsigned>(this->csi_256_packet_count_.load(std::memory_order_relaxed)));
-  }
-
   if (this->selected_algorithm_ == CsiAlgorithm::MVS) {
+    publish_study_();
     if (motion_3_binary_sensor_ != nullptr) {
       const bool seen_3 = mvs_3_confirmation_seen_.load(std::memory_order_acquire);
       const uint32_t last_3 = mvs_3_last_confirmation_ms_.load(std::memory_order_relaxed);
@@ -331,90 +319,7 @@ void ESPWiFiSensing::loop() {
       }
       if(active_3!=mvs_3_published_state_){
         mvs_3_published_state_=active_3;
-        const uint32_t route=mvs_3_last_confirmation_route_.load(std::memory_order_relaxed);
-        const char *via=route==2?"GLOBAL70":route==1?"GLOBAL48":"SEM";
-        ESP_LOGI(TAG,"MVS3 observador %s | ULTIMA_VIA=%s | RETENCAO=%u ms",
-          active_3?"ON":"OFF",via,static_cast<unsigned>(motion_hold_time_ms_));
         if(motion_mvs3_binary_sensor_)motion_mvs3_binary_sensor_->publish_state(active_3);
-      }
-      if (static_cast<uint32_t>(now - learn_last_log_ms_) >= 60000U) {
-        learn_last_log_ms_ = now;
-        // Short uppercase topic names are easier to scan in ESPHome logs;
-        // the firmware itself cannot adjust the viewer's font size.
-        const uint32_t route = mvs_3_last_confirmation_route_.load(std::memory_order_relaxed);
-        const char *via = route == 2 ? "GLOBAL70" : route == 1 ? "GLOBAL48" : "SEM";
-        const uint32_t scored = mvs_3_scored_observations_.load(std::memory_order_relaxed);
-        const uint32_t applied = mvs_3_priority_metric_observations_.load(std::memory_order_relaxed);
-        const uint32_t total_minute = scored - mvs_3_prev_scored_log_;
-        const uint32_t applied_minute = applied - mvs_3_prev_priority_log_;
-        mvs_3_prev_scored_log_ = scored;
-        mvs_3_prev_priority_log_ = applied;
-        const unsigned percent70 = total_minute == 0 ? 0 :
-            static_cast<unsigned>(100ULL * applied_minute / total_minute);
-
-        if (seen_3) {
-          const uint32_t age_s = csi_elapsed_or_zero(now, last_3) / 1000U;
-          ESP_LOGI(TAG, "ESTADO: MOVIMENTO=%s | TOP2=%s | ULTIMA=%us VIA=%s | 70_USADO=%u/%u (%u%%)",
-            active_3 ? "ON" : "OFF", priority_active_.load() ? "QUALIFICADO" : "INATIVO",
-            static_cast<unsigned>(age_s), via, static_cast<unsigned>(applied_minute),
-            static_cast<unsigned>(total_minute), percent70);
-        } else {
-          ESP_LOGI(TAG, "ESTADO: MOVIMENTO=%s | TOP2=%s | ULTIMA=SEM | 70_USADO=%u/%u (%u%%)",
-            active_3 ? "ON" : "OFF", priority_active_.load() ? "QUALIFICADO" : "INATIVO",
-            static_cast<unsigned>(applied_minute), static_cast<unsigned>(total_minute), percent70);
-        }
-
-        if (priority_active_.load()) {
-          ESP_LOGI(TAG, "TOP 2: #%u [%u/8 cand=%.2f peso=%.2f] + #%u [%u/8 cand=%.2f peso=%.2f] | QUALIFICADAS=%u/48 JANELA=%u/8",
-            static_cast<unsigned>(priority_bins_[0].load()),
-            static_cast<unsigned>(priority_hits_[0].load()), priority_candidates_[0].load(), priority_weights_[0].load(),
-            static_cast<unsigned>(priority_bins_[1].load()),
-            static_cast<unsigned>(priority_hits_[1].load()), priority_candidates_[1].load(), priority_weights_[1].load(),
-            static_cast<unsigned>(learn_recurrent_.load()), static_cast<unsigned>(learn_window_.load()));
-        } else {
-          ESP_LOGI(TAG, "TOP 2: INATIVO (48 PORTADORAS) | QUALIFICADAS=%u/48 JANELA=%u/8",
-            static_cast<unsigned>(learn_recurrent_.load()), static_cast<unsigned>(learn_window_.load()));
-        }
-
-        ESP_LOGI(TAG, "MIN/MAX: MELHOR=#%u [%u/8 cand=%.2f peso=%.2f] | PIOR=#%u [%u/8 cand=%.2f peso=%.2f] | promov=%u fortes=%u fracas=%u media=%.2f",
-          static_cast<unsigned>(learn_best_.load()), static_cast<unsigned>(learn_best_hits_.load()),
-          learn_best_candidate_.load(), learn_best_weight_.load(),
-          static_cast<unsigned>(learn_low_.load()), static_cast<unsigned>(learn_low_hits_.load()),
-          learn_low_candidate_.load(), learn_low_weight_.load(),
-          static_cast<unsigned>(learn_promoted_.load()), static_cast<unsigned>(learn_strong_.load()),
-          static_cast<unsigned>(learn_weak_.load()), learn_mean_candidate_.load());
-
-        ESP_LOGI(TAG, "APRENDIZAGEM: rev=%u ep=%u elegiveis=%u ignorados=%u rejeitados=%u silencio=%u | prequiet=%u transicoes=%u 10x=%u 256x=%u",
-          static_cast<unsigned>(learn_revisions_.load()), static_cast<unsigned>(learn_episodes_.load()),
-          static_cast<unsigned>(learn_eligible_episodes_.load()), static_cast<unsigned>(learn_skipped_episodes_.load()),
-          static_cast<unsigned>(learn_rejected_.load()), static_cast<unsigned>(learn_quiet_.load()),
-          static_cast<unsigned>(learn_prequiet_bins_.load()), static_cast<unsigned>(learn_transition_bins_.load()),
-          static_cast<unsigned>(learn_last_over10x_.load()), static_cast<unsigned>(learn_last_over256x_.load()));
-
-        ESP_LOGI(TAG, "DIAGNOSTICO: global=%.3f held=%u | rawquiet=%u energia=%.6f limite=%.6f obs=%u good=%u/%u discard=%u resets=%u gaps=%u",
-          learn_score_.load(), static_cast<unsigned>(learn_held_.load()),
-          static_cast<unsigned>(learn_raw_quiet_.load()), learn_energy_.load(), learn_limit_.load(),
-          static_cast<unsigned>(learn_observations_.load()),
-          static_cast<unsigned>(learn_good_.load()), static_cast<unsigned>(learn_count_.load()),
-          static_cast<unsigned>(learn_discarded_.load()), static_cast<unsigned>(learn_hold_resets_.load()),
-          static_cast<unsigned>(learn_gaps_.load()));
-
-        if(silence_validated_.load(std::memory_order_acquire)){
-          char line[192]{};size_t used=0;const uint32_t shown=std::min<uint32_t>(silence_top_count_.load(),3U);
-          for(uint32_t i=0;i<shown;++i){
-            const int n=std::snprintf(line+used,sizeof(line)-used,"%s#%u=%u/%.2f var=%.4f",i?"##":"",
-              static_cast<unsigned>(silence_top_bins_[i].load()),static_cast<unsigned>(silence_top_movement_[i].load()),
-              silence_top_weights_[i].load(),silence_top_variation_[i].load());
-            if(n<0||static_cast<size_t>(n)>=sizeof(line)-used)break;used+=static_cast<size_t>(n);
-          }
-          ESP_LOGI(TAG,"SILENCIO 5/8 (observacao): %s | BLOCOS=%u | PARES=%u | INTERRUPCOES=%u",
-            shown?line:"SEM CANDIDATAS 5/8",static_cast<unsigned>(silence_accepted_blocks_.load()),
-            static_cast<unsigned>(silence_pairs_.load()),static_cast<unsigned>(silence_interruptions_.load()));
-        }else{
-          ESP_LOGI(TAG,"SILENCIO PENDENTE: BLOCOS=%u/3 JANELAS_ATUAIS=%u/12 | PARES=%u | INTERRUPCOES=%u",
-            static_cast<unsigned>(silence_pending_blocks_.load()),static_cast<unsigned>(silence_valid_windows_.load()),
-            static_cast<unsigned>(silence_pairs_.load()),static_cast<unsigned>(silence_interruptions_.load()));
-        }
       }
       publish_mvs3_ha_diagnostics_(now);
     }
@@ -439,16 +344,7 @@ void ESPWiFiSensing::loop() {
     }
     if(selected!=this->mvs_selected_published_){
       this->mvs_selected_published_=selected;
-      ESP_LOGI(TAG,"MOVIMENTO SELECIONADO=%s via=%s",selected?"ON":"OFF",
-        this->mvs3_motion_source_.load(std::memory_order_relaxed)?"MVS3":"MVS1");
       if(this->motion_binary_sensor_)this->motion_binary_sensor_->publish_state(selected);
-    }
-    if (seen && last != this->mvs_last_logged_confirmation_ms_) {
-      // Throttle refresh logs while retaining the actual timestamp on every confirmation.
-      if (static_cast<uint32_t>(now - this->mvs_last_logged_confirmation_ms_) >= 10000U) {
-        ESP_LOGD(TAG, "MVS hold refreshed (last confirmation=%u)", static_cast<unsigned>(last));
-        this->mvs_last_logged_confirmation_ms_ = last;
-      }
     }
     const uint32_t last_packet = this->mvs_last_packet_ms_.load(std::memory_order_relaxed);
     const uint32_t last_accepted = this->mvs_last_accepted_ms_.load(std::memory_order_relaxed);
@@ -875,81 +771,44 @@ void ESPWiFiSensing::csi_callback_(
                 (static_cast<uint32_t>(data->rx_ctrl.rx_channel_estimate_len) << 18U);
 #endif
       const uint32_t ping_state = self->ping_state_.load();
-      noise.observe_packet(raw_256,data->mac,data->rx_ctrl.channel,format,sample_now,
-          (ping_state & 1U) != 0U,quiet_allowed,ping_state);
-      uint32_t bins[3]{};uint8_t movement[3]{};float weights[3]{},variations[3]{};
-      const size_t silence_count=noise.best_qualified_three(learn,bins,movement,weights,variations);
-      self->silence_snapshot_version_.fetch_add(1);
-      self->silence_validated_.store(noise.ready());
-      self->silence_pending_blocks_.store(noise.provisional_blocks(),std::memory_order_relaxed);
-      self->silence_accepted_blocks_.store(noise.accepted_blocks(),std::memory_order_relaxed);
-      self->silence_valid_windows_.store(noise.current_valid_windows(),std::memory_order_relaxed);
-      self->silence_interruptions_.store(noise.interruptions(),std::memory_order_relaxed);
-      self->silence_pairs_.store(noise.total_pairs(),std::memory_order_relaxed);
-      self->silence_top_count_.store(static_cast<uint32_t>(silence_count));
-      for(size_t i=0;i<3;++i){
-        self->silence_top_bins_[i].store(bins[i]);
-        self->silence_top_movement_[i].store(movement[i]);
-        self->silence_top_weights_[i].store(weights[i]);
-        self->silence_top_variation_[i].store(variations[i],std::memory_order_relaxed);
+      noise.observe_study_packet(raw_256, data->mac, data->rx_ctrl.channel, format, sample_now,
+          (ping_state & 1U) != 0U, quiet_allowed, learn.in_episode(),
+          learn.last_raw_motion(), learn.eligible_episodes(), ping_state);
+
+      const uint32_t eligible = learn.eligible_episodes(), revisions = learn.revisions();
+      const uint32_t blocks = noise.accepted_blocks();
+      const uint32_t top_count = static_cast<uint32_t>(self->mvs_3_algorithm_.priority_count());
+      uint32_t top[3]{};
+      for (size_t i = 0; i < top_count; ++i)
+        top[i] = static_cast<uint32_t>(self->mvs_3_algorithm_.priority_bin(i));
+      const bool new_episode = eligible != self->study_source_eligible_;
+      const bool new_revision = revisions != self->study_source_revisions_;
+      // The priority algorithm reviews after each new eligible episode or
+      // guarded weight revision; silence-only updates never alter that TOP.
+      if ((new_episode && learn.episode_window_count() == CsiLearning::kEpisodeWindow) || new_revision) {
+        ++self->study_source_review_;
+        self->study_source_review_seconds_ = static_cast<uint32_t>(esp_timer_get_time() / 1000000LL);
       }
-      self->silence_snapshot_version_.fetch_add(1);
-      if(third.observation_added){
-        self->learn_quiet_.store(learn.quiet_blocks());
-        self->learn_episodes_.store(learn.episodes());
-        self->learn_rejected_.store(learn.rejected());
-        self->learn_revisions_.store(learn.revisions());
-        self->learn_discarded_.store(learn.discarded_blocks());
-        self->learn_hold_resets_.store(learn.hold_resets());
-        self->learn_gaps_.store(learn.discontinuities());
-        self->learn_good_.store(learn.quiet_good());
-        self->learn_count_.store(learn.quiet_count());
-        self->learn_energy_.store(learn.last_total());
-        self->learn_limit_.store(learn.quiet_limit());
-        self->learn_raw_quiet_.store(learn.last_raw_quiet());
-        self->learn_held_.store(self->mvs_3_algorithm_.motion_state());
-        self->learn_score_.store(third.score);
-        self->priority_active_.store(self->mvs_3_algorithm_.priority_active());
-        self->mvs_3_scored_observations_.store(self->mvs_3_algorithm_.scored_observations(),
-                                             std::memory_order_relaxed);
-        self->mvs_3_priority_metric_observations_.store(
-            self->mvs_3_algorithm_.priority_metric_observations(), std::memory_order_relaxed);
-        for (size_t i = 0; i < 2; ++i) {
-          const size_t bin = self->mvs_3_algorithm_.priority_bin(i);
-          self->priority_bins_[i].store(static_cast<uint32_t>(bin));
-          self->priority_hits_[i].store(learn.hits(bin));
-          self->priority_candidates_[i].store(learn.candidate(bin));
-          self->priority_weights_[i].store(learn.weights()[bin]);
-        }
-        // Extra HA metadata only: keep existing TOP 2 log fields untouched.
-        const size_t top_count = self->mvs_3_algorithm_.priority_count();
-        self->priority_third_bin_.store(
-            top_count == 3 ? static_cast<uint32_t>(self->mvs_3_algorithm_.priority_bin(2)) : 0,
-            std::memory_order_relaxed);
-        // Silence remains diagnostic-only and never feeds MVS3 TOP selection.
-        self->priority_count_.store(static_cast<uint32_t>(top_count), std::memory_order_release);
+      if (!self->study_source_seen_ || new_episode || new_revision ||
+          blocks != self->study_source_blocks_) {
+        self->study_snapshot_.capture(learn, noise,
+            static_cast<uint32_t>(esp_timer_get_time() / 1000000LL),
+            self->study_source_review_, self->study_source_review_seconds_, top_count, top);
+        self->study_source_seen_ = true;
+        self->study_source_eligible_ = eligible;
+        self->study_source_revisions_ = revisions;
+        self->study_source_blocks_ = blocks;
+      }
+      if (third.observation_added) {
+        self->priority_bins_[0].store(top[0]);
+        self->priority_bins_[1].store(top[1]);
+        self->priority_third_bin_.store(top[2], std::memory_order_relaxed);
+        self->priority_count_.store(top_count, std::memory_order_release);
         self->learn_observations_.store(static_cast<uint32_t>(self->mvs_3_algorithm_.observation_count()));
-        self->learn_window_.store(static_cast<uint32_t>(learn.episode_window_count()));
-        self->learn_recurrent_.store(learn.recurrent_bins());
-        self->learn_promoted_.store(learn.promoted_bins());
-        self->learn_strong_.store(learn.strong_bins());
-        self->learn_weak_.store(learn.weak_bins());
-        self->learn_last_over10x_.store(learn.last_episode_over10x());
-        self->learn_last_over256x_.store(learn.last_episode_over256x());
-        self->learn_eligible_episodes_.store(learn.eligible_episodes());
-        self->learn_skipped_episodes_.store(learn.skipped_episodes());
-        self->learn_prequiet_bins_.store(learn.last_prequiet_bins());
-        self->learn_transition_bins_.store(learn.last_transition_bins());
-        self->learn_mean_candidate_.store(learn.mean_candidate());
-        size_t hi = 0, lo = 0;
-        for (size_t i = 1; i < CsiLearning::kBins; ++i) {
-          if (learn.candidate(i) > learn.candidate(hi)) hi = i;
+        size_t lo = 0;
+        for (size_t i = 1; i < CsiLearning::kBins; ++i)
           if (learn.candidate(i) < learn.candidate(lo)) lo = i;
-        }
-        self->learn_best_.store(hi); self->learn_low_.store(lo);
-        self->learn_best_hits_.store(learn.hits(hi)); self->learn_low_hits_.store(learn.hits(lo));
-        self->learn_best_candidate_.store(learn.candidate(hi)); self->learn_best_weight_.store(learn.weights()[hi]);
-        self->learn_low_candidate_.store(learn.candidate(lo)); self->learn_low_weight_.store(learn.weights()[lo]);
+        self->learn_low_.store(lo);
       }
     }
   } else if (self->selected_algorithm_ == CsiAlgorithm::VARIANCE) {
