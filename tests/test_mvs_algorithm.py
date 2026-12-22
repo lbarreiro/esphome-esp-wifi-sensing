@@ -155,3 +155,18 @@ def test_native_csi_does_not_link_unused_esp_radar():
     schema = Path("components/esp_wifi_sensing/__init__.py").read_text()
     assert 'if config[CONF_GAIN_COMPENSATION]:\n' in schema
     assert 'esp32.add_idf_component(name="espressif/esp_csi_gain_ctrl", ref="0.1.5")' in schema
+
+
+def test_mvs2_observer_and_report_delivery_wiring():
+    component = Path("components/esp_wifi_sensing")
+    observer = (component / "mvs2_observer.cpp").read_text()
+    assert "const CsiLearning &learning, const CsiNoiseLearning &noise" in observer
+    assert "learning_.observe" not in observer and "noise_.interrupt" not in observer
+    assert "set_ping" not in observer and "previous_weights_" in observer
+    package = Path("esphome/esp-sensing.yaml").read_text()
+    assert "motion_mvs2:" in package and ',MVS2,' in package
+    assert "- interval: 1min" in package and "mvs_study_last_ack" in package
+    assert "study_delivery().complete(ok, millis())" in package
+    assert "study_delivery().complete(false, millis())" in package
+    assert "- MVS2\n" not in package  # never a selectable operational source
+    assert "- delay: 1h" in package

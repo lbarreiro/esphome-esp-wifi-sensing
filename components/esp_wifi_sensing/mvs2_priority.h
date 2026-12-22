@@ -1,0 +1,241 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#include "csi_learning.h"
+#include "csi_noise_learning.h"
+
+namespace esphome {
+namespace esp_wifi_sensing {
+
+// MVS2-only copy of the MVS3 selection/retention rules. No writes to MVS3.
+// With two or three qualified bins, 70% is shared by the selected group.
+// Below two qualified bins, the ordinary weighted 48-bin score is retained.
+class Mvs2Priority {
+ public:
+  static constexpr size_t kTop = 2;  // Two qualified carriers activate the TOP group.
+  static constexpr size_t kMaxTop = 3;  // An optional third qualified carrier joins it.
+  // Existing TOP members may be retained at 4/8 when fewer than two new bins qualify at 5/8.
+  static constexpr size_t kTopRetentionHits = 4;
+  static constexpr size_t kBins = CsiLearning::kBins;
+  static constexpr float kTopShare = 0.70f;
+  static constexpr float kOtherShare = 0.30f;
+  static constexpr float kEpsilon = 1.0e-4f;
+
+  bool active() const { return active_; }
+  size_t top_bin(size_t index) const { return index < active_count_ ? top_[index] : 0; }
+  size_t active_count() const { return active_count_; }
+  // The episode window, not the weight revision, controls priority membership.
+  // Run only after NEW eligible evidence (or after a weight revision).
+  // A disqualified bin is replaced immediately if two alternatives qualify;
+  // otherwise the priority path falls back to the weighted 48-bin metric.
+  // When both old bins still qualify, a challenger must exceed the weakest
+  // current candidate by 0.05 for TWO consecutive eligible episodes.
+  // This prevents small ranking oscillations from churning the Top 2.
+  // Returns true only when membership or activation actually changes.
+  // Identical refresh cadence and hysteresis; only the rank changes.
+  // Before sufficient measurements are available, use the reference rank.
+  bool contrast_ready() const { return contrast_ready_; }
+  bool refresh(const CsiLearning &learning, const CsiNoiseLearning &noise, bool weights_changed = false) {
+    if (learning.eligible_episodes() == last_eligible_episodes_ && !weights_changed) return false;
+    const bool ready = noise.study_ready() && learning.episode_window_count() == CsiLearning::kEpisodeWindow;
+    if (ready != contrast_ready_) pending_count_ = 0; // evidence cannot cross rank scales
+    contrast_ready_ = ready;
+    for (size_t i = 0; i < kBins; ++i)
+      ranks_[i] = contrast_ready_ ? CsiNoiseLearning::quality(noise.movement_variation(i), noise.silence_variation(i)) : learning.candidate(i);
+    const uint32_t eligible = learning.eligible_episodes();
+    const bool new_episode = eligible != last_eligible_episodes_;
+    last_eligible_episodes_ = eligible;
+
+    // Snapshot the previous TOP before any replacement. Only these members may
+    // use the 4/8 retention rule; new members still need the normal 5/8 gate.
+    const size_t previous_count = active_count_;
+    size_t previous_top[kMaxTop]{};
+    for (size_t j = 0; j < previous_count; ++j) previous_top[j] = top_[j];
+
+    size_t best[kTop]{};
+    size_t found = 0;
+    if (learning.episode_window_count() == CsiLearning::kEpisodeWindow) {
+      // Same 5/8-qualified carriers, ordered by movement/silence contrast.
+      for (size_t i = 0; i < kBins; ++i) {
+        if (!qualified_(learning, i)) continue;
+        size_t pos = 0;
+        while (pos < found && (rank_(learning, best[pos]) > rank_(learning, i) ||
+            (rank_(learning, best[pos]) == rank_(learning, i) && best[pos] < i))) ++pos;
+        if (pos >= kTop) continue;
+        if (found < kTop) ++found;
+        for (size_t j = found - 1; j > pos; --j) best[j] = best[j - 1];
+        best[pos] = i;
+      }
+
+      // If fewer than two carriers qualify at 5/8, retain incumbents at 4/8.
+      if (active_ && found < kTop) {
+        size_t fallback[kMaxTop]{};
+        size_t fallback_count = 0;
+        for (size_t j = 0; j < previous_count; ++j) {
+          const size_t i = previous_top[j];
+          if (learning.hits(i) < kTopRetentionHits) continue;
+          bool already_selected = false;
+          for (size_t k = 0; k < found; ++k)
+            already_selected = already_selected || best[k] == i;
+          if (already_selected) continue;
+
+          size_t pos = fallback_count;
+          while (pos > 0 && rank_(learning, fallback[pos - 1]) < rank_(learning, i)) {
+            fallback[pos] = fallback[pos - 1];
+            --pos;
+          }
+          fallback[pos] = i;
+          ++fallback_count;
+        }
+        for (size_t j = 0; j < fallback_count && found < kTop; ++j)
+          best[found++] = fallback[j];
+      }
+    }
+    const bool enough = found == kTop;
+    if (!enough) {
+      pending_count_ = 0;
+      if (!active_) return false;
+      active_ = false;
+      active_count_ = 0;
+      for (size_t j = 0; j < kMaxTop; ++j) top_[j] = 0;
+      return true;
+    }
+
+    const bool same_pair = active_ &&
+        ((top_[0] == best[0] && top_[1] == best[1]) ||
+         (top_[0] == best[1] && top_[1] == best[0]));
+    if (same_pair) {
+      // Update displayed ranking without resetting the detection filter.
+      top_[0] = best[0];
+      top_[1] = best[1];
+      pending_count_ = 0;
+      const bool third_changed = refresh_third_(learning);
+      return third_changed;
+    }
+
+    bool old_retained = active_;
+    if (active_) {
+      for (size_t j = 0; j < kTop; ++j)
+        old_retained = old_retained && learning.hits(top_[j]) >= kTopRetentionHits;
+    }
+    if (old_retained) {
+      // Only consider a better-ranked pair if the improvement is meaningful
+      // and verified in successive independent episodes.
+      if (!new_episode ||
+          rank_(learning,best[1]) < std::min(rank_(learning,top_[0]),
+                                             rank_(learning,top_[1])) + 0.05f) {
+        pending_count_ = 0;
+        const bool third_changed = refresh_third_(learning);
+        return third_changed;
+      }
+      if (pending_count_ != 0 && pending_[0] == best[0] && pending_[1] == best[1]) {
+        ++pending_count_;
+      } else {
+        pending_[0] = best[0];
+        pending_[1] = best[1];
+        pending_count_ = 1;
+      }
+      if (pending_count_ < 2) {
+        const bool third_changed = refresh_third_(learning);
+        return third_changed;
+      }
+    }
+
+    // First valid pair, or replacement of an invalid pair: no extra delay.
+    active_ = true;
+    top_[0] = best[0];
+    top_[1] = best[1];
+    active_count_ = kTop;
+    refresh_third_(learning, previous_top, previous_count);
+    pending_count_ = 0;
+    return true;
+  }
+
+  // Two separately normalized populations: the 2-3 selected bins receive
+  // 70% of global decision energy; the other 46-45 receive 30%, regardless
+  // of their previously learned relative weights.
+  float combined_energy(const float *energy, const float *weights,
+                        bool allow_priority = true) const {
+    float all_energy = 0.0f, all_weight = 0.0f;
+    for (size_t i = 0; i < kBins; ++i) {
+      all_energy += energy[i] * weights[i];
+      all_weight += weights[i];
+    }
+    if (!active_) return all_energy / all_weight;
+    float top_energy = 0.0f, top_weight = 0.0f;
+    for (size_t j = 0; j < active_count_; ++j) {
+      const size_t i = top_[j];
+      const float weighted = energy[i] * weights[i];
+      top_energy += weighted;
+      top_weight += weights[i];
+    }
+    const float top_mean = top_energy / top_weight;
+    const float other_mean = std::max(0.0f, all_energy - top_energy) / (all_weight - top_weight);
+    if (!allow_priority) return all_energy / all_weight;
+    return kTopShare * top_mean + kOtherShare * other_mean;
+  }
+
+  float quiet_jitter(const CsiLearning &learning) const {
+    float energy[kBins];
+    for (size_t i = 0; i < kBins; ++i) energy[i] = learning.quiet_energy(i);
+    return std::sqrt(combined_energy(energy, learning.weights()) + kEpsilon);
+  }
+
+ private:
+  bool qualified_(const CsiLearning &learning, size_t i) const {
+    return learning.hits(i) >= CsiLearning::kMinHits &&
+           learning.candidate(i) > 1.0001f;
+  }
+
+  float rank_(const CsiLearning &, size_t i) const { return ranks_[i]; }
+  float ranks_[kBins]{};
+  bool contrast_ready_{false};
+
+  // Prefer any new 5/8-qualified third bin. If none exists, retain a previous
+  // TOP member at 4/8; the same active rank orders fallback members.
+  bool refresh_third_(const CsiLearning &learning, const size_t *previous_top = nullptr,
+                      size_t previous_count = 0) {
+    if (!active_) return false;
+    size_t best_third = kBins;
+    for (size_t i = 0; i < kBins; ++i) {
+      if (i == top_[0] || i == top_[1] ||
+          !qualified_(learning, i)) continue;
+      if (best_third == kBins || rank_(learning,i) > rank_(learning,best_third) ||
+          (rank_(learning,i) == rank_(learning,best_third) && i < best_third))
+        best_third = i;
+    }
+    if (best_third == kBins) {
+      if (previous_top != nullptr) {
+        for (size_t j = 0; j < previous_count; ++j) {
+          const size_t i = previous_top[j];
+          if (i == top_[0] || i == top_[1] || learning.hits(i) < kTopRetentionHits) continue;
+          if (best_third == kBins || rank_(learning, i) > rank_(learning, best_third))
+            best_third = i;
+        }
+      } else if (active_count_ >= kMaxTop && top_[2] != top_[0] && top_[2] != top_[1] &&
+                 learning.hits(top_[2]) >= kTopRetentionHits) {
+        best_third = top_[2];
+      }
+    }
+    const size_t next_count = best_third == kBins ? kTop : kMaxTop;
+    const bool changed = active_count_ != next_count ||
+        (next_count == kMaxTop && top_[2] != best_third);
+    active_count_ = next_count;
+    top_[2] = next_count == kMaxTop ? best_third : 0;
+    return changed;
+  }
+
+  size_t top_[kMaxTop]{};
+  size_t active_count_{0};
+  size_t pending_[kTop]{};
+  uint8_t pending_count_{0};
+  uint32_t last_eligible_episodes_{0};
+  bool active_{false};
+};
+
+}  // namespace esp_wifi_sensing
+}  // namespace esphome

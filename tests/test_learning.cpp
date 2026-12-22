@@ -7,6 +7,8 @@
 #include "experimental_mvs_algorithm.h"
 #include "csi_noise_learning.h"
 #include "csi_study_report.h"
+#include "mvs2_observer.h"
+#include "study_delivery.h"
 
 using namespace esphome::esp_wifi_sensing;
 
@@ -331,6 +333,36 @@ int main() {
     assert(varied.hits(selected_bin)>=5);  // mandatory movement eligibility
     assert(selected_bin==expected_movement[j]); // silence cannot reorder eligible carriers
   }
+
+  // MVS2 ranks the SAME qualified candidates using independently measured
+  // contrast. Deliberately give unqualified bin 7 the greatest contrast.
+  CsiNoiseLearning ranked_contrast;
+  uint32_t rank_time=0;
+  auto rank_frame = [&](bool high, bool moving, uint32_t eligible) {
+    for (size_t i=0;i<48;++i) {
+      float delta = i==0 ? 0.0f : 0.02f;
+      if (moving) delta = i==0 ? 0.0f : i==7 ? 0.40f : i==9 ? 0.25f : i==8 ? 0.20f : i==6 ? 0.15f : 0.04f;
+      quiet_packet.subcarriers[i].amplitude = std::expm1(1.0f + (high ? delta : 0.0f));
+    }
+    ranked_contrast.observe_study_packet(quiet_packet,quiet_mac,1,1,rank_time,true,!moving,moving,moving,eligible,1);
+    rank_time += 100;
+  };
+  for (uint32_t i=0;i<=3600;++i) rank_frame(i%2,false,0);
+  for (uint32_t ep=0;ep<8;++ep) {
+    for (unsigned i=0;i<12;++i) rank_frame(i%2,true,ep);
+    rank_frame(false,false,ep+1);
+  }
+  assert(ranked_contrast.study_ready());
+  assert(ranked_contrast.movement_variation(0)==0 && ranked_contrast.silence_variation(0)==0);
+  Mvs2Priority quality_priority;
+  assert(quality_priority.refresh(varied,ranked_contrast));
+  assert(quality_priority.contrast_ready() && quality_priority.active_count()==3);
+  assert(quality_priority.top_bin(0)==9 && quality_priority.top_bin(1)==8 && quality_priority.top_bin(2)==6);
+  assert(!quality_priority.refresh(varied,ranked_contrast)); // no extra vote from time/silence
+  float quality_energy[48]{},quality_weights[48]{};
+  for (size_t i=0;i<48;++i) quality_weights[i]=1.0f;
+  for (size_t i=0;i<quality_priority.active_count();++i) quality_energy[quality_priority.top_bin(i)]=1.0f;
+  assert(std::fabs(quality_priority.combined_energy(quality_energy,quality_weights)-0.70f)<0.0001f);
 
   // Priority depends on movement evidence, not on silence readiness.
   Mvs3Priority priority;
@@ -689,6 +721,8 @@ int main() {
   // including after MVS-3 revises its internal weights.
   MvsAlgorithm reference_alone, reference_beside;
   ExperimentalMvsAlgorithm adaptive, learned_alone;
+  Mvs2Observer shadow, quality_shadow;
+  bool quality_active = false;
   bool revised=false, used_unrestricted_70_while_quiet=false;
   for(uint32_t t=0;t<13800;++t) {
     const bool moving=t>=600 && ((t-600)%1600 >= 400 && (t-600)%1600 < 450);
@@ -700,6 +734,16 @@ int main() {
     const bool qualified_before=adaptive.priority_active();
     const uint32_t metric_count_before=adaptive.priority_metric_observations();
     const auto e=adaptive.process(packet,t*100);
+    const auto shadow_result=shadow.process(packet,t*100,adaptive.learning(),adaptive.noise_learning());
+    quality_shadow.process(packet,t*100,adaptive.learning(),ranked_contrast);
+    quality_active |= quality_shadow.contrast_ready() && quality_shadow.priority_active();
+    // Exact parity while no contrast measurements exist. Even after revisions.
+    assert(shadow_result.ready==e.ready && shadow_result.motion==e.motion);
+    assert(shadow_result.score==e.score && shadow_result.observation_added==e.observation_added);
+    assert(shadow.last_motion_time()==adaptive.last_motion_time());
+    assert(shadow.priority_count()==adaptive.priority_count());
+    for (size_t i=0;i<shadow.priority_count();++i) assert(shadow.priority_bin(i)==adaptive.priority_bin(i));
+
     assert(adaptive.last_confirmation_route()<=2); // only 48-bin or global 70/30 route
     // On a quiet observation, 70/30 must still be used if Top2 is valid.
     // This fails under the old simultaneous-response restriction.
@@ -735,5 +779,33 @@ int main() {
   assert(revised && adaptive.learning().episodes()==8);
   assert(adaptive.learning().revisions()==1);
   assert(used_unrestricted_70_while_quiet);
-  std::puts("C++ MVS3 single global 70/30 decision, weight revisions and MVS1 isolation: PASS");
+  assert(quality_active);
+  static_assert(sizeof(Mvs2Observer) < 5000, "Observer must not duplicate the large CSI training buffers");
+  // Retry tests: same frozen payload, acknowledgement, reboot suppression,
+  // missed exact boundary, queue bound and millis wraparound.
+  StudyDelivery delivery;
+  const auto slot = StudyDelivery::slot(2026,12,22,6);
+  assert(slot==StudyDelivery::slot(2026,12,22,11));
+  assert(slot+1==StudyDelivery::slot(2026,12,22,12));
+  assert(delivery.enqueue(slot,0,"frozen"));
+  assert(!delivery.enqueue(slot,0,"duplicate"));
+  assert(delivery.begin(100));
+  assert(!delivery.begin(101));
+  assert(delivery.complete(false,200)==0);
+  assert(delivery.body()=="frozen");
+  assert(!delivery.begin(200+StudyDelivery::kRetryMs-1));
+  assert(delivery.begin(200+StudyDelivery::kRetryMs));
+  assert(delivery.complete(true,300201)==slot);
+  assert(!delivery.begin(300202));
+  StudyDelivery rebooted;
+  assert(!rebooted.enqueue(slot,slot,"already sent"));
+  for (uint32_t i=1;i<=4;++i) assert(rebooted.enqueue(slot+i,slot,"next"));
+  assert(rebooted.full() && !rebooted.enqueue(slot+5,slot,"overflow"));
+  assert(rebooted.begin(UINT32_MAX-100));
+  assert(rebooted.complete(false,UINT32_MAX-50)==0);
+  assert(!rebooted.begin(100));
+  assert(rebooted.begin(StudyDelivery::kRetryMs));
+  assert(rebooted.complete(true,StudyDelivery::kRetryMs)==slot+1);
+  assert(rebooted.enqueue(slot+5,slot+1,"recovered"));
+  std::puts("C++ MVS1/MVS3 isolation, MVS2 parity/quality, and report retries: PASS");
 }

@@ -40,7 +40,7 @@ jobs:
           fi
       - name: Execute C++ learning tests
         run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -Itests/stubs -Icomponents/esp_wifi_sensing tests/test_learning.cpp components/esp_wifi_sensing/mvs_algorithm.cpp components/esp_wifi_sensing/experimental_mvs_algorithm.cpp -o /tmp/test_learning
+          g++ -std=c++17 -Wall -Wextra -Werror -Itests/stubs -Icomponents/esp_wifi_sensing tests/test_learning.cpp components/esp_wifi_sensing/mvs_algorithm.cpp components/esp_wifi_sensing/experimental_mvs_algorithm.cpp components/esp_wifi_sensing/mvs2_observer.cpp -o /tmp/test_learning
           /tmp/test_learning
       - name: Validate YAML and compile ESP32 firmware
         run: |

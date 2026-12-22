@@ -22,7 +22,9 @@
 #include "adaptive_baseline.h"
 #include "mvs_algorithm.h"
 #include "experimental_mvs_algorithm.h"
+#include "mvs2_observer.h"
 #include "csi_study_report.h"
+#include "study_delivery.h"
 
 namespace esphome {
 namespace esp_wifi_sensing {
@@ -41,13 +43,13 @@ class ESPWiFiSensing : public Component {
   void set_gain_compensation_enabled(bool enabled);
   void set_algorithm(CsiAlgorithm algorithm) { this->selected_algorithm_ = algorithm; }
   void set_motion_binary_sensor(binary_sensor::BinarySensor *sensor) { this->motion_binary_sensor_ = sensor; }
-  void set_motion_threshold(float threshold) { this->motion_threshold_ = threshold; this->mvs_algorithm_.set_threshold(threshold); this->mvs_3_algorithm_.set_threshold(threshold); }
-  void set_filter_window(uint32_t count) { this->mvs_algorithm_.set_filter_window(count); this->mvs_3_algorithm_.set_filter_window(count); }
-  void set_filter_count(uint32_t count) { this->mvs_algorithm_.set_filter_count(static_cast<uint8_t>(count)); this->mvs_3_algorithm_.set_filter_count(static_cast<uint8_t>(count)); }
-  void set_update_interval(uint32_t ms) { this->mvs_algorithm_.set_update_interval(ms); this->mvs_3_algorithm_.set_update_interval(ms); }
-  void set_quiet_boot_samples(uint32_t count) { this->mvs_algorithm_.set_quiet_boot_samples(count); this->mvs_3_algorithm_.set_quiet_boot_samples(count); }
-  void set_quiet_alpha(float alpha) { this->mvs_algorithm_.set_quiet_alpha(alpha); this->mvs_3_algorithm_.set_quiet_alpha(alpha); }
-  void set_quiet_update_limit(float limit) { this->mvs_algorithm_.set_quiet_update_limit(limit); this->mvs_3_algorithm_.set_quiet_update_limit(limit); }
+  void set_motion_threshold(float threshold) { this->motion_threshold_ = threshold; this->mvs_algorithm_.set_threshold(threshold); this->mvs_3_algorithm_.set_threshold(threshold); this->mvs_2_observer_.set_threshold(threshold); }
+  void set_filter_window(uint32_t count) { this->mvs_algorithm_.set_filter_window(count); this->mvs_3_algorithm_.set_filter_window(count); this->mvs_2_observer_.set_filter_window(count); }
+  void set_filter_count(uint32_t count) { this->mvs_algorithm_.set_filter_count(static_cast<uint8_t>(count)); this->mvs_3_algorithm_.set_filter_count(static_cast<uint8_t>(count)); this->mvs_2_observer_.set_filter_count(static_cast<uint8_t>(count)); }
+  void set_update_interval(uint32_t ms) { this->mvs_algorithm_.set_update_interval(ms); this->mvs_3_algorithm_.set_update_interval(ms); this->mvs_2_observer_.set_update_interval(ms); }
+  void set_quiet_boot_samples(uint32_t count) { this->mvs_algorithm_.set_quiet_boot_samples(count); this->mvs_3_algorithm_.set_quiet_boot_samples(count); this->mvs_2_observer_.set_quiet_boot_samples(count); }
+  void set_quiet_alpha(float alpha) { this->mvs_algorithm_.set_quiet_alpha(alpha); this->mvs_3_algorithm_.set_quiet_alpha(alpha); this->mvs_2_observer_.set_quiet_alpha(alpha); }
+  void set_quiet_update_limit(float limit) { this->mvs_algorithm_.set_quiet_update_limit(limit); this->mvs_3_algorithm_.set_quiet_update_limit(limit); this->mvs_2_observer_.set_quiet_update_limit(limit); }
   void set_ping_interval(uint32_t ms) { this->ping_interval_ms_ = ms; }
   void set_ping_enabled(bool enabled) {
     // One atomic word: parity is ON/OFF, upper bits identify transitions.
@@ -62,11 +64,14 @@ class ESPWiFiSensing : public Component {
   void set_baseline_fall_time(uint32_t time_ms) { this->adaptive_baseline_.set_baseline_fall_time(time_ms); this->baseline_fall_time_ms_ = time_ms; }
   void set_learning_delay(uint32_t delay_ms) { this->adaptive_baseline_.set_learning_delay(delay_ms); this->learning_delay_ms_ = delay_ms; }
   void set_warmup_time(uint32_t time_ms) { this->warmup_time_ms_ = time_ms; }
-  void set_motion_hold_time(uint32_t time_ms) { this->motion_hold_time_ms_ = time_ms < MvsAlgorithm::kMinimumHoldMs ? MvsAlgorithm::kMinimumHoldMs : time_ms; this->mvs_algorithm_.set_hold_time(this->motion_hold_time_ms_); this->mvs_3_algorithm_.set_hold_time(this->motion_hold_time_ms_); }
+  void set_motion_hold_time(uint32_t time_ms) { this->motion_hold_time_ms_ = time_ms < MvsAlgorithm::kMinimumHoldMs ? MvsAlgorithm::kMinimumHoldMs : time_ms; this->mvs_algorithm_.set_hold_time(this->motion_hold_time_ms_); this->mvs_3_algorithm_.set_hold_time(this->motion_hold_time_ms_); this->mvs_2_observer_.set_hold_time(this->motion_hold_time_ms_); }
   void set_statistics_window(uint32_t time_ms) { this->statistics_window_ms_ = time_ms; }
   void set_statistics_update(uint32_t time_ms) { this->statistics_update_ms_ = time_ms; }
 
   void set_motion_3_binary_sensor(binary_sensor::BinarySensor *sensor) { motion_3_binary_sensor_ = sensor; }
+  void set_motion_mvs2_binary_sensor(binary_sensor::BinarySensor *sensor) { motion_mvs2_binary_sensor_ = sensor; }
+  std::string mvs2_study_status() const;
+  StudyDelivery &study_delivery() { return study_delivery_; }
   void set_motion_mvs3_binary_sensor(binary_sensor::BinarySensor *sensor) { motion_mvs3_binary_sensor_ = sensor; }
   void set_mvs3_motion_source(bool enabled) { mvs3_motion_source_.store(enabled, std::memory_order_relaxed); }
   void set_top3_binary_sensor(binary_sensor::BinarySensor *sensor) { top3_binary_sensor_ = sensor; }
@@ -193,6 +198,13 @@ class ESPWiFiSensing : public Component {
   bool mvs3_ha_last_seen_{false};
   bool mvs3_ha_last_weakest_valid_{false};
 
+  // Isolated optional MVS2: never used by existing detector/learning/ping paths.
+  binary_sensor::BinarySensor *motion_mvs2_binary_sensor_{nullptr};
+  Mvs2Observer mvs_2_observer_{};
+  std::atomic<uint32_t> mvs_2_last_confirmation_ms_{0};
+  std::atomic<bool> mvs_2_confirmation_seen_{false};
+  std::atomic<uint32_t> mvs_2_selection_{0};
+  bool mvs_2_published_state_{false}, mvs_2_initial_state_published_{false};
   CsiParser csi_3_parser_{};
   ExperimentalMvsAlgorithm mvs_3_algorithm_{};
   std::atomic<uint32_t> mvs_3_last_confirmation_ms_{0};
@@ -205,6 +217,7 @@ class ESPWiFiSensing : public Component {
   std::atomic<uint32_t> priority_count_{0}, priority_third_bin_{0};
   std::atomic<uint32_t> priority_bins_[2]{};
   // Experimental data never feed the operational TOP or detector.
+  StudyDelivery study_delivery_{};
   CsiStudySnapshot study_snapshot_{};
   uint32_t study_source_eligible_{0}, study_source_blocks_{0}, study_source_revisions_{0};
   uint32_t study_source_review_{0}, study_source_review_seconds_{0};

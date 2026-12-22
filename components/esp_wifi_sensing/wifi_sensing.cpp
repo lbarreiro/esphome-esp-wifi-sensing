@@ -233,6 +233,19 @@ void ESPWiFiSensing::publish_mvs3_ha_diagnostics_(uint32_t now) {
 }
 
 
+std::string ESPWiFiSensing::mvs2_study_status() const {
+  const uint32_t packed = mvs_2_selection_.load(std::memory_order_acquire);
+  std::string status = "MVS2 TOP OBSERVADOR: ";
+  const uint32_t count = packed & 3U;
+  if (!count) status += "INATIVO";
+  for (uint32_t i = 0; i < count; ++i) {
+    if (i) status += ", ";
+    status += std::to_string((packed >> (3U + 6U*i)) & 63U);
+  }
+  status += (packed & 4U) ? " (QUALIDADE)" : " (MOVIMENTO; estudo pendente)";
+  return status;
+}
+
 uint32_t ESPWiFiSensing::study_snapshot_age_seconds() const {
   return static_cast<uint32_t>(esp_timer_get_time() / 1000000LL) - study_data_.at_seconds;
 }
@@ -373,6 +386,17 @@ void ESPWiFiSensing::loop() {
                  static_cast<unsigned>(observation_age));
       }
       this->mvs_last_stall_log_ms_ = now;
+    }
+    // MVS2 publishes independently, AFTER the existing MVS1/MVS3 paths.
+    if (motion_mvs2_binary_sensor_ != nullptr) {
+      const bool seen_2 = mvs_2_confirmation_seen_.load(std::memory_order_acquire);
+      const uint32_t last_2 = mvs_2_last_confirmation_ms_.load(std::memory_order_relaxed);
+      const bool active_2 = seen_2 && csi_elapsed_or_zero(now, last_2) < motion_hold_time_ms_;
+      if (!mvs_2_initial_state_published_ || active_2 != mvs_2_published_state_) {
+        mvs_2_initial_state_published_ = true;
+        mvs_2_published_state_ = active_2;
+        motion_mvs2_binary_sensor_->publish_state(active_2);
+      }
     }
     this->new_csi_sample_ = false;
     return;
@@ -809,6 +833,21 @@ void ESPWiFiSensing::csi_callback_(
         for (size_t i = 1; i < CsiLearning::kBins; ++i)
           if (learn.candidate(i) < learn.candidate(lo)) lo = i;
         self->learn_low_.store(lo);
+      }
+      // Same parsed packet, same clock and shared learning, read-only.
+      // MVS2 cannot affect any earlier decision or the quiet/ping policy.
+      if (self->motion_mvs2_binary_sensor_ != nullptr) {
+        const auto second = self->mvs_2_observer_.process(raw_256, sample_now, learn, noise);
+        if (second.motion) {
+          self->mvs_2_last_confirmation_ms_.store(self->mvs_2_observer_.last_motion_time(), std::memory_order_relaxed);
+          self->mvs_2_confirmation_seen_.store(true, std::memory_order_release);
+        }
+        const auto &observer = self->mvs_2_observer_;
+        uint32_t packed = static_cast<uint32_t>(observer.priority_count());
+        if (observer.contrast_ready()) packed |= 4U;
+        for (size_t i = 0; i < observer.priority_count(); ++i)
+          packed |= static_cast<uint32_t>(observer.priority_bin(i)) << (3U + 6U*i);
+        self->mvs_2_selection_.store(packed, std::memory_order_release);
       }
     }
   } else if (self->selected_algorithm_ == CsiAlgorithm::VARIANCE) {

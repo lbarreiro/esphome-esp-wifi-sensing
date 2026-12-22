@@ -25,7 +25,7 @@ esphome:
             then:
               - script.execute: mvs1_ping_policy
 
-# Registo temporário em RAM das ativações MVS1/MVS3. Cada linha só é fechada
+# Registo temporário em RAM das ativações MVS1/MVS2/MVS3. Cada linha só é fechada
 # quando o respetivo sensor passa a OFF; os dados não são escritos na flash.
 globals:
   - id: mvs1_episode_start_epoch
@@ -36,6 +36,23 @@ globals:
     type: std::string
     restore_value: no
     initial_value: '""'
+  - id: mvs2_episode_start_epoch
+    type: int64_t
+    restore_value: no
+    initial_value: '0'
+  - id: mvs2_episode_start_iso
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  # Only acknowledged slot IDs persist; reports themselves remain in RAM.
+  - id: mvs_study_last_ack
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: mvs_study_full_warned_slot
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
   - id: mvs3_episode_start_epoch
     type: int64_t
     restore_value: no
@@ -132,54 +149,17 @@ time:
                     level: WARN
                     format: "Envio CSV às 12:00 não iniciado: hora inválida ou envio anterior em curso"
 
-      # Relatório experimental independente do CSV diário.
+      # Exact scheduled attempt, plus minute-based recovery below.
       - seconds: 0
         minutes: 0
         hours: [0, 6, 12, 18]
         then:
-          - if:
-              condition:
-                lambda: return id(mvs_daily_log_clock).now().is_valid();
-              then:
-                - http_request.send:
-                    method: POST
-                    url: https://ntfy.lbarreiro.net/csi
-                    request_headers:
-                      Title: "${friendly_name} | MVS3"
-                      Content-Type: text/plain; charset=utf-8
-                    body: !lambda |-
-                      auto now = id(mvs_daily_log_clock).now();
-                      auto stamp = [&](uint32_t age) -> std::string {
-                        time_t ts = static_cast<time_t>(now.timestamp) - age;
-                        struct tm local{};
-                        char buf[32]{};
-                        if (localtime_r(&ts, &local) == nullptr ||
-                            strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &local) == 0)
-                          return "N/D";
-                        return buf;
-                      };
-                      std::string body = id(wifi_sensing).study_report();
-                      body += "\n\nDados: ";
-                      body += id(wifi_sensing).study_has_snapshot() ?
-                          stamp(id(wifi_sensing).study_snapshot_age_seconds()) : "PENDENTE";
-                      body += "\nUltima revisao TOP: ";
-                      body += id(wifi_sensing).study_has_review() ?
-                          stamp(id(wifi_sensing).study_review_age_seconds()) : "PENDENTE";
-                      return body;
-                    on_response:
-                      then:
-                        - lambda: |-
-                            if (response->status_code < 200 || response->status_code >= 300)
-                              ESP_LOGW("mvs_log", "Falha no relatorio MVS3: HTTP %d", response->status_code);
-                    on_error:
-                      then:
-                        - logger.log:
-                            level: WARN
-                            format: "Falha de ligacao ao ntfy ao enviar relatorio MVS3"
-              else:
-                - logger.log:
-                    level: WARN
-                    format: "Relatorio MVS3 nao enviado: hora invalida"
+          - script.execute: mvs_study_delivery
+
+interval:
+  - interval: 1min
+    then:
+      - script.execute: mvs_study_delivery
 
 http_request:
   verify_ssl: true
@@ -277,6 +257,81 @@ switch:
     restore_mode: ALWAYS_OFF
 
 script:
+  # Independent study delivery; freeze each slot on first capture, retry the
+  # same report after failure, and acknowledge only HTTP 2xx.
+  - id: mvs_study_delivery
+    mode: single
+    then:
+      - lambda: |-
+          const auto now = id(mvs_daily_log_clock).now();
+          if (!now.is_valid()) return;
+          auto &delivery = id(wifi_sensing).study_delivery();
+          const uint32_t slot = delivery.slot(now.year, now.month, now.day_of_month, now.hour);
+          if (!delivery.needs_capture(slot, id(mvs_study_last_ack))) return;
+          if (delivery.full()) {
+            if (id(mvs_study_full_warned_slot) != slot) {
+              ESP_LOGW("mvs_log", "Fila de relatorios MVS3 cheia; horario %u aguarda vaga", static_cast<unsigned>(slot));
+              id(mvs_study_full_warned_slot) = slot;
+            }
+            return;
+          }
+          auto stamp = [&](uint32_t age) -> std::string {
+            time_t ts = static_cast<time_t>(now.timestamp) - age;
+            struct tm local{};
+            char buf[32]{};
+            if (localtime_r(&ts, &local) == nullptr ||
+                strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &local) == 0)
+              return "N/D";
+            return buf;
+          };
+          std::string body = id(wifi_sensing).study_report();
+          body += "\n\n" + id(wifi_sensing).mvs2_study_status();
+          body += "\nDados: ";
+          body += id(wifi_sensing).study_has_snapshot() ?
+              stamp(id(wifi_sensing).study_snapshot_age_seconds()) : "PENDENTE";
+          body += "\nUltima revisao TOP: ";
+          body += id(wifi_sensing).study_has_review() ?
+              stamp(id(wifi_sensing).study_review_age_seconds()) : "PENDENTE";
+          char scheduled[8]{};
+          snprintf(scheduled, sizeof(scheduled), "%02u:00", static_cast<unsigned>((now.hour / 6U)*6U));
+          body += "\nHorario: " + now.strftime("%Y-%m-%d") + " " + scheduled;
+          delivery.enqueue(slot, id(mvs_study_last_ack), std::move(body));
+      - if:
+          condition:
+            and:
+              - wifi.connected:
+              - lambda: |-
+                  return id(mvs_daily_log_clock).now().is_valid() &&
+                         !id(mvs_csv_uploading) && id(wifi_sensing).study_delivery().begin(millis());
+          then:
+            - lambda: |-
+                ESP_LOGI("mvs_log", "A enviar relatorio MVS3 (horario %u)",
+                         static_cast<unsigned>(id(wifi_sensing).study_delivery().current_slot()));
+            - http_request.send:
+                method: POST
+                url: https://ntfy.lbarreiro.net/csi
+                request_headers:
+                  Title: "${friendly_name} | MVS3"
+                  Content-Type: text/plain; charset=utf-8
+                body: !lambda |-
+                  return id(wifi_sensing).study_delivery().body();
+                on_response:
+                  then:
+                    - lambda: |-
+                        const bool ok = response->status_code >= 200 && response->status_code < 300;
+                        const auto ack = id(wifi_sensing).study_delivery().complete(ok, millis());
+                        if (ack) {
+                          id(mvs_study_last_ack) = ack;
+                          ESP_LOGI("mvs_log", "Relatorio MVS3 aceite: HTTP %d (horario %u)", response->status_code, static_cast<unsigned>(ack));
+                        } else {
+                          ESP_LOGW("mvs_log", "Falha no relatorio MVS3: HTTP %d; reenvio apos 5 min", response->status_code);
+                        }
+                on_error:
+                  then:
+                    - lambda: |-
+                        id(wifi_sensing).study_delivery().complete(false, millis());
+                        ESP_LOGW("mvs_log", "Falha de ligacao ao ntfy; reenvio MVS3 apos 5 min");
+
   # A regra horária só gere os pings quando MVS3 determina o movimento.
   # Com MVS1 selecionado, o interruptor dos pings fica manual.
   - id: mvs1_ping_policy
@@ -351,6 +406,37 @@ binary_sensor:
               }
               id(mvs1_episode_start_epoch) = 0;
               id(mvs1_episode_start_iso).clear();
+    motion_mvs2:
+      id: mvs2_observer
+      name: "MVS2 Observador"
+      on_state:
+        then:
+          - lambda: |-
+              auto now = id(mvs_daily_log_clock).now();
+              if (!now.is_valid()) {
+                ESP_LOGW("mvs_log", "MVS2 mudou de estado sem hora sincronizada; evento não registado");
+                return;
+              }
+              if (id(mvs2_observer).state) {
+                if (id(mvs2_episode_start_epoch) == 0) {
+                  id(mvs2_episode_start_epoch) = static_cast<int64_t>(now.timestamp);
+                  id(mvs2_episode_start_iso) = now.strftime("%Y-%m-%dT%H:%M:%S%z");
+                }
+                return;
+              }
+              if (id(mvs2_episode_start_epoch) == 0) return;
+              const int64_t duration = static_cast<int64_t>(now.timestamp) -
+                                       id(mvs2_episode_start_epoch);
+              if (duration >= 0) {
+                id(mvs_csv_data) += id(mvs2_episode_start_iso) + "," +
+                    now.strftime("%Y-%m-%dT%H:%M:%S%z") + ",MVS2," +
+                    std::to_string(static_cast<long long>(duration)) + "\n";
+              } else {
+                ESP_LOGW("mvs_log", "Hora recuou durante episódio MVS2; evento descartado");
+              }
+              id(mvs2_episode_start_epoch) = 0;
+              id(mvs2_episode_start_iso).clear();
+
     motion_mvs3:
       id: mvs3_observer
       name: "MVS3 Observador"
