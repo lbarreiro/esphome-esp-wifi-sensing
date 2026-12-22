@@ -391,9 +391,12 @@ void ESPWiFiSensing::loop() {
     if (motion_mvs2_binary_sensor_ != nullptr) {
       const bool seen_2 = mvs_2_confirmation_seen_.load(std::memory_order_acquire);
       const uint32_t last_2 = mvs_2_last_confirmation_ms_.load(std::memory_order_relaxed);
-      const bool active_2 = seen_2 && csi_elapsed_or_zero(now, last_2) < motion_hold_time_ms_;
-      if (!mvs_2_initial_state_published_ || active_2 != mvs_2_published_state_) {
+      const bool active_2 = seen_2 && static_cast<uint32_t>(now - last_2) < motion_hold_time_ms_;
+      if (!mvs_2_initial_state_published_) {
+        motion_mvs2_binary_sensor_->publish_state(false);
         mvs_2_initial_state_published_ = true;
+      }
+      if (active_2 != mvs_2_published_state_) {
         mvs_2_published_state_ = active_2;
         motion_mvs2_binary_sensor_->publish_state(active_2);
       }

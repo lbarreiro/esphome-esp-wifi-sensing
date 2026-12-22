@@ -263,7 +263,7 @@ script:
     mode: single
     then:
       - lambda: |-
-          const auto now = id(mvs_daily_log_clock).now();
+          auto now = id(mvs_daily_log_clock).now();
           if (!now.is_valid()) return;
           auto &delivery = id(wifi_sensing).study_delivery();
           const uint32_t slot = delivery.slot(now.year, now.month, now.day_of_month, now.hour);
