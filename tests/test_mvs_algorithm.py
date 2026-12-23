@@ -109,7 +109,8 @@ def test_native_ha_diagnostics_show_study_only_contrast_scores():
     assert "learn_last_log_ms_" not in cpp
     package = Path("esphome/esp-sensing.yaml").read_text()
     assert "hours: [0, 6, 12, 18]" in package and "study_report()" in package
-    assert "hours: 12" in package and "mvs_csv_snapshot" in package
+    assert "hours: 12" not in package and "mvs_csv_" not in package
+    assert "episode_start_" not in package and "method: PUT" not in package
     priority = (component / "mvs3_priority.h").read_text()
     assert "return refresh_legacy_(learning, weights_changed);" in priority
     assert "return learning.candidate(i);" in priority
@@ -164,7 +165,10 @@ def test_mvs2_observer_and_report_delivery_wiring():
     assert "learning_.observe" not in observer and "noise_.interrupt" not in observer
     assert "set_ping" not in observer and "previous_weights_" in observer
     package = Path("esphome/esp-sensing.yaml").read_text()
-    assert "motion_mvs2:" in package and ',MVS2,' in package
+    assert "motion_mvs2:" in package and 'name: "MVS2 Observador"' in package
+    assert "motion_mvs3:" in package and 'name: "MVS3 Observador"' in package
+    assert "motion_3:" in package and 'name: "MVS1 Observador"' in package
+    assert '- script.execute: mvs1_ping_policy' in package
     assert "- interval: 1min" in package and "mvs_study_last_ack" in package
     assert "study_delivery().complete(ok, millis())" in package
     assert "study_delivery().complete(false, millis())" in package

@@ -189,7 +189,8 @@ remain unchanged. The diagnostic never feeds either detector.
   periodic MVS3 diagnostics are removed; essential warnings/errors remain.
 - The ESP Sensing package sends the latest coherent study report with its
   snapshot/review date to the CSI ntfy topic at 00:00, 06:00, 12:00 and
-  18:00 Europe/Lisbon. The separate daily CSV at noon is unchanged.
+  18:00 Europe/Lisbon. The daily event CSV and its RAM buffers are removed;
+  use Home Assistant history for detector comparisons.
 - Insufficient evidence is PENDENTE, never fabricated zeros. A shared
   measurement metric makes the estimates comparable, but different window
   lengths and self-labelled episodes are limitations. This is not a
@@ -323,5 +324,5 @@ package is validated using ESPHome 2026.12.1.
 
 - MVS1 e MVS3 operacionais mantêm os algoritmos, estado, aprendizagem, 5/8, retenção 4/8, limiar, hold, pings e entidades anteriores. O MVS2 não é uma opção do seletor de movimento nem intervém na aprendizagem de silêncio.
 - MVS2 recebe os mesmos pacotes CSI de 256 bytes já analisados pelo parser MVS3, e lê (sem escrever) os pesos e evidência MVS3. Mantém perfil, calibração, filtro, referência de ruído, TOP e hold próprios. Usa a mesma métrica global 70/30, fallback de 48, regras de substituição (+0,05 no ranking e dois episódios) e 2–3 portadoras. Apenas o ranking muda para M/max(S,0,01%) quando há dados; antes disso usa o ranking de movimento original. Não se alteram os gates: uma candidata 0/0 tem qualidade zero, não é artificialmente promovida pela razão.
-- O relatório mantém o TOP experimental estrito (5/8) e acrescenta o TOP real MVS2, que pode diferir devido à retenção/histerese. Começar as 72h de comparação depois de surgir QUALIDADE. A entidade HA **MVS2 Observador** e o CSV diário (mesmos campos, sensor MVS2) registam os estados do observador.
-- Relatório ntfy: 00/06/12/18h Europe/Lisbon, verificação por minuto para recuperar disparos perdidos, fila FIFO RAM de até quatro relatórios imutáveis, repetição após pelo menos 5 min de falha HTTP/ligação. Apenas HTTP 2xx confirma; último horário confirmado persistido. Falha de comunicação após aceitação pelo servidor pode gerar duplicado; os relatórios em RAM não sobrevivem a reinício, e indisponibilidade superior à capacidade perde horários que não chegaram a ser capturados. O CSV diário mantém o agendamento e mecanismo de envio originais.
+- O relatório mantém o TOP experimental estrito (5/8) e acrescenta o TOP real MVS2, que pode diferir devido à retenção/histerese. Começar as 72h de comparação depois de surgir QUALIDADE. A entidade HA **MVS2 Observador** regista os estados do observador; a comparação usa o histórico do Home Assistant.
+- Relatório ntfy: 00/06/12/18h Europe/Lisbon, verificação por minuto para recuperar disparos perdidos, fila FIFO RAM de até quatro relatórios imutáveis, repetição após pelo menos 5 min de falha HTTP/ligação. Apenas HTTP 2xx confirma; último horário confirmado persistido. Falha de comunicação após aceitação pelo servidor pode gerar duplicado; os relatórios em RAM não sobrevivem a reinício, e indisponibilidade superior à capacidade perde horários que não chegaram a ser capturados. O CSV diário de comparação e a respetiva acumulação em RAM foram removidos; o relatório de estudo mantém-se.
